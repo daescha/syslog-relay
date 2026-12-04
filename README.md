@@ -1,4 +1,4 @@
-# syslogrelay
+# syslog-relay
 
 A Go syslog sender, receiver and codec for services that ship audit logs. The sender queues records, survives
 target outages and fans out to several targets over TCP, TLS, UDP or unix sockets. The parser keeps structured data

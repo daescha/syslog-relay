@@ -1,4 +1,4 @@
-module github.com/daescha/syslogrelay
+module github.com/daescha/syslog-relay
 
 go 1.26.0
 
