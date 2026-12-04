@@ -214,12 +214,12 @@ func (r *Receiver) runStream(ctx context.Context) error {
 					<-slots
 				}
 			}()
-			r.serve(ctx, conn)
+			r.serve(ctx, conn, listener.Addr().Network())
 		})
 	}
 }
 
-func (r *Receiver) serve(ctx context.Context, conn net.Conn) {
+func (r *Receiver) serve(ctx context.Context, conn net.Conn, network string) {
 	stop := closeOnDone(ctx, conn)
 	defer stop()
 
@@ -240,10 +240,10 @@ func (r *Receiver) serve(ctx context.Context, conn net.Conn) {
 			if errors.Is(err, io.EOF) || errors.Is(err, os.ErrDeadlineExceeded) || shuttingDown(ctx, err) {
 				return
 			}
-			r.reject(err, nil, "tcp")
+			r.reject(err, nil, network)
 			return
 		}
-		r.dispatch(ctx, frame, "tcp")
+		r.dispatch(ctx, frame, network)
 	}
 }
 
@@ -269,7 +269,7 @@ func (r *Receiver) runPacket(ctx context.Context) error {
 		if n > 0 {
 			frame := make([]byte, n)
 			copy(frame, buf[:n])
-			r.dispatch(ctx, frame, "udp")
+			r.dispatch(ctx, frame, conn.LocalAddr().Network())
 		}
 		if err != nil {
 			if shuttingDown(ctx, err) {

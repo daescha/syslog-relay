@@ -434,6 +434,27 @@ var _ = Describe("Receiver", func() {
 		Eventually(got.all, 2*time.Second).Should(HaveLen(1))
 	})
 
+	DescribeTable("labels received messages with the socket network",
+		func(scheme string) {
+			meter, sum := newMetrics()
+			received, err := meter.Int64Counter("syslog.received")
+			Expect(err).NotTo(HaveOccurred())
+			path := filepath.Join(GinkgoT().TempDir(), "in.sock")
+			_, got, stop := startReceiver(scheme+"://"+path, func(o *ReceiverOptions) { o.Received = received })
+			defer stop()
+
+			conn, err := net.Dial(scheme, path)
+			Expect(err).NotTo(HaveOccurred())
+			defer conn.Close()
+			_, err = io.WriteString(conn, "<134>1 - h a 1 - - local\n")
+			Expect(err).NotTo(HaveOccurred())
+			Eventually(got.all).Should(HaveLen(1))
+			Expect(sum("syslog.received", attribute.String(AttrTransport, scheme))).To(Equal(int64(1)))
+		},
+		Entry("unix", "unix"),
+		Entry("unixgram", "unixgram"),
+	)
+
 	It("accepts octet-counted frames over tcp", func() {
 		recv, got, stop := startReceiver("tcp://127.0.0.1:0")
 		defer stop()
