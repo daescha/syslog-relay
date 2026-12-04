@@ -31,10 +31,14 @@ func (t Target) Address() string {
 	if network == "unix" || network == "unixgram" {
 		return address
 	}
-	if _, _, err := net.SplitHostPort(address); err != nil {
-		return net.JoinHostPort(address, strconv.Itoa(DefaultPort))
+	return net.JoinHostPort(hostPort(address))
+}
+
+func hostPort(address string) (host, port string) {
+	if host, port, err := net.SplitHostPort(address); err == nil {
+		return host, port
 	}
-	return address
+	return strings.TrimSuffix(strings.TrimPrefix(address, "["), "]"), strconv.Itoa(DefaultPort)
 }
 
 func (t Target) Validate() error {
@@ -52,10 +56,7 @@ func (t Target) Validate() error {
 	default:
 		return fmt.Errorf("syslog target %q uses network %q: use tcp, udp, unix or unixgram", string(t), network)
 	}
-	host, port, err := net.SplitHostPort(address)
-	if err != nil {
-		host, port = address, strconv.Itoa(DefaultPort)
-	}
+	host, port := hostPort(address)
 	if host == "" {
 		return fmt.Errorf("syslog target %q names no host", string(t))
 	}

@@ -144,6 +144,13 @@ var _ = Describe("Target", func() {
 		Expect(Target("udp://logs.example:601").Network()).To(Equal("udp"))
 	})
 
+	It("adds the default port to a bracketed IPv6 host", func() {
+		t := Target("tcp://[::1]")
+		Expect(t.Validate()).To(Succeed())
+		Expect(t.Address()).To(Equal("[::1]:514"))
+		Expect(Target("tcp://[]").Validate()).To(MatchError(ContainSubstring("names no host")))
+	})
+
 	It("reads a bare path as a stream socket", func() {
 		t := Target("/var/run/audit/egress.sock")
 		Expect(t.Network()).To(Equal("unix"))
