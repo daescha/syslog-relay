@@ -54,6 +54,7 @@ const (
 	DefaultFailureCooldown = time.Second
 	DefaultLogInterval     = 30 * time.Second
 	DefaultMaxConnAge      = 20 * time.Second
+	DefaultWriteTimeout    = 10 * time.Second
 )
 
 type RelayOptions struct {
@@ -79,6 +80,8 @@ type RelayOptions struct {
 	LogInterval time.Duration
 	// Redials a target after this age, less up to a quarter of jitter, so records spread across its replicas.
 	MaxConnAge time.Duration
+	// Bounds each write to a target; zero means DefaultWriteTimeout.
+	WriteTimeout time.Duration
 }
 
 type record struct {
@@ -210,6 +213,7 @@ func (r *Relay) Shutdown(timeout time.Duration) {
 		case <-c.done:
 		case <-ctx.Done():
 			r.logger.Warn("syslog relay: target drain timed out", "target", c.target.Address(), "queued", len(c.queue))
+			c.cancel()
 		}
 	}
 }
@@ -247,6 +251,7 @@ func (o *RelayOptions) applyDefaults() {
 		{&o.FailureCooldown, DefaultFailureCooldown},
 		{&o.LogInterval, DefaultLogInterval},
 		{&o.MaxConnAge, DefaultMaxConnAge},
+		{&o.WriteTimeout, DefaultWriteTimeout},
 	} {
 		if *d.field <= 0 {
 			*d.field = d.fallback
@@ -542,7 +547,12 @@ func (c *syslogTransport) send(ctx context.Context, rec *record) error {
 	case "tcp", "unix":
 		frame = octetCounted(line)
 	}
-	if _, err := c.net.Write(frame); err != nil {
+	nc := c.net
+	_ = nc.SetWriteDeadline(time.Now().Add(opts.WriteTimeout))
+	stop := context.AfterFunc(ctx, func() { _ = nc.SetWriteDeadline(time.Now()) })
+	_, err := nc.Write(frame)
+	stop()
+	if err != nil {
 		_ = c.net.Close()
 		c.net = nil
 		return err

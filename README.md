@@ -33,6 +33,7 @@ relay.Record(syslogrelay.FacilityAuthPriv, syslogrelay.SeverityInfo, `{"action":
 - `OnFull` picks what a full queue does: `DropOnFull` drops the record, `BlockOnFull` waits up to `FullTimeout`.
 - A failed send pauses the target for `FailureCooldown` and redials. `MaxConnAge` redials healthy connections too,
   with jitter, so records spread across the replicas behind a load balancer.
+- `WriteTimeout` bounds each write, so a peer that stops reading fails the send instead of stalling its target.
 - `Shutdown` drains the queues until the timeout.
 
 ### Receive and forward

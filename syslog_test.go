@@ -852,6 +852,7 @@ var _ = Describe("RelayOptions timings", func() {
 		"cooldown": {func(o *RelayOptions) *time.Duration { return &o.FailureCooldown }, DefaultFailureCooldown},
 		"log":      {func(o *RelayOptions) *time.Duration { return &o.LogInterval }, DefaultLogInterval},
 		"age":      {func(o *RelayOptions) *time.Duration { return &o.MaxConnAge }, DefaultMaxConnAge},
+		"write":    {func(o *RelayOptions) *time.Duration { return &o.WriteTimeout }, DefaultWriteTimeout},
 	}
 
 	It("keeps the defaults", func() {
@@ -859,6 +860,7 @@ var _ = Describe("RelayOptions timings", func() {
 		Expect(DefaultFailureCooldown).To(Equal(time.Second))
 		Expect(DefaultLogInterval).To(Equal(30 * time.Second))
 		Expect(DefaultMaxConnAge).To(Equal(20 * time.Second))
+		Expect(DefaultWriteTimeout).To(Equal(10 * time.Second))
 	})
 
 	for name, t := range timings {
@@ -899,6 +901,66 @@ var _ = Describe("RelayOptions timings", func() {
 		time.Sleep(30 * time.Millisecond)
 		relay.Record(FacilityLocal0, SeverityInfo, "old")
 		Eventually(accepted.Load).Should(BeEquivalentTo(2))
+	})
+
+	Context("with a peer that stops reading", func() {
+		var (
+			lis      net.Listener
+			accepted atomic.Int32
+		)
+		BeforeEach(func() {
+			var err error
+			lis, err = net.Listen("tcp", "127.0.0.1:0")
+			Expect(err).NotTo(HaveOccurred())
+			accepted.Store(0)
+			go func() {
+				var held []net.Conn
+				defer func() {
+					for _, c := range held {
+						_ = c.Close()
+					}
+				}()
+				for {
+					c, err := lis.Accept()
+					if err != nil {
+						return
+					}
+					held = append(held, c)
+					accepted.Add(1)
+				}
+			}()
+			DeferCleanup(func() { _ = lis.Close() })
+		})
+		flood := func(relay *Relay) {
+			for range 400 {
+				relay.Record(FacilityLocal0, SeverityInfo, strings.Repeat("x", 60000))
+			}
+		}
+
+		It("redials once a write outlasts WriteTimeout", func() {
+			relay := NewRelay(RelayOptions{AppName: "test", WriteTimeout: 100 * time.Millisecond,
+				FailureCooldown: 10 * time.Millisecond})
+			relay.SetTargets([]Target{Target("tcp://" + lis.Addr().String())})
+			defer relay.Shutdown(time.Second)
+			flood(relay)
+			Eventually(accepted.Load, 5*time.Second).Should(BeNumerically(">=", 2))
+		})
+
+		It("removes the target without waiting on the write", func() {
+			relay := NewRelay(RelayOptions{AppName: "test"})
+			relay.SetTargets([]Target{Target("tcp://" + lis.Addr().String())})
+			defer relay.Shutdown(time.Second)
+			flood(relay)
+			Eventually(accepted.Load).Should(BeEquivalentTo(1))
+			time.Sleep(200 * time.Millisecond)
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				relay.SetTargets(nil)
+			}()
+			Eventually(done, 2*time.Second).Should(BeClosed())
+		})
 	})
 
 	It("keeps a failed record and resends it once the target is back", func() {
