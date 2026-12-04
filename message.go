@@ -40,6 +40,8 @@ const (
 	TimeFormatMicro = "2006-01-02T15:04:05.000000Z07:00"
 )
 
+var now = time.Now
+
 const (
 	nilValue    = "-"
 	maxPriority = 191
@@ -190,9 +192,13 @@ func parse3164(m Message, rest string) (Message, error) {
 	const stampLen = 15
 	if len(rest) >= stampLen {
 		if ts, err := time.Parse(time.Stamp, rest[:stampLen]); err == nil {
-			now := time.Now()
-			m.Timestamp = time.Date(now.Year(), ts.Month(), ts.Day(),
+			current := now().UTC()
+			m.Timestamp = time.Date(current.Year(), ts.Month(), ts.Day(),
 				ts.Hour(), ts.Minute(), ts.Second(), 0, time.UTC)
+			// RFC 3164 stamps carry no year; one more than a day ahead was sent last year.
+			if m.Timestamp.After(current.Add(24 * time.Hour)) {
+				m.Timestamp = m.Timestamp.AddDate(-1, 0, 0)
+			}
 			rest = strings.TrimPrefix(rest[stampLen:], " ")
 		}
 	}

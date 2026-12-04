@@ -242,6 +242,19 @@ var _ = Describe("Parse", func() {
 		Expect(m.Timestamp.Day()).To(Equal(14))
 	})
 
+	It("dates an RFC3164 stamp ahead of now in the previous year", func() {
+		DeferCleanup(func() { now = time.Now })
+		now = func() time.Time { return time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC) }
+
+		m, err := Parse([]byte("<34>Dec 31 23:00:00 myhost myapp: from last year"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(m.Timestamp).To(Equal(time.Date(2025, 12, 31, 23, 0, 0, 0, time.UTC)))
+
+		m, err = Parse([]byte("<34>Mar  1 12:00:00 myhost myapp: skewed clock"))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(m.Timestamp.Year()).To(Equal(2026))
+	})
+
 	It("reads an RFC3164 line with no pid", func() {
 		m, err := Parse([]byte("<34>Aug  4 10:11:12 myhost myapp: no pid here"))
 		Expect(err).NotTo(HaveOccurred())
