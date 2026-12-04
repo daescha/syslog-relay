@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -113,6 +114,21 @@ func matchesAll(set attribute.Set, attrs []attribute.KeyValue) bool {
 		}
 	}
 	return true
+}
+
+// Accept returns the next queued error, or a real connection when none is queued.
+type scriptedListener struct {
+	net.Listener
+	errs chan error
+}
+
+func (l *scriptedListener) Accept() (net.Conn, error) {
+	select {
+	case err := <-l.errs:
+		return nil, err
+	default:
+		return l.Listener.Accept()
+	}
 }
 
 var _ = Describe("Target", func() {
@@ -482,6 +498,47 @@ var _ = Describe("Receiver", func() {
 		Expect(err).NotTo(HaveOccurred())
 
 		Consistently(got.all, 200*time.Millisecond).Should(BeEmpty())
+	})
+
+	Context("when Accept fails", func() {
+		var lis *scriptedListener
+		BeforeEach(func() {
+			inner, err := net.Listen("tcp", "127.0.0.1:0")
+			Expect(err).NotTo(HaveOccurred())
+			lis = &scriptedListener{Listener: inner, errs: make(chan error, 8)}
+		})
+
+		It("retries a temporary error", func() {
+			lis.errs <- syscall.EMFILE
+			lis.errs <- syscall.EMFILE
+			recv, got, stop := startReceiver("", func(o *ReceiverOptions) { o.Listener = lis })
+			defer stop()
+
+			conn, err := net.Dial("tcp", recv.Addr().String())
+			Expect(err).NotTo(HaveOccurred())
+			defer conn.Close()
+			_, err = io.WriteString(conn, "<134>1 - h a 1 - - after retry\n")
+			Expect(err).NotTo(HaveOccurred())
+			Eventually(got.all).Should(HaveLen(1))
+		})
+
+		It("returns a fatal error without waiting on open connections", func() {
+			recv, err := NewReceiver(ReceiverOptions{Listener: lis, Handler: func(context.Context, Message) {}})
+			Expect(err).NotTo(HaveOccurred())
+			done := make(chan error, 1)
+			go func() { done <- recv.Run(context.Background()) }()
+			Eventually(recv.Addr).ShouldNot(BeNil())
+
+			conn, err := net.Dial("tcp", recv.Addr().String())
+			Expect(err).NotTo(HaveOccurred())
+			defer conn.Close()
+			time.Sleep(100 * time.Millisecond)
+			lis.errs <- fmt.Errorf("listener broke")
+			wake, err := net.Dial("tcp", recv.Addr().String())
+			Expect(err).NotTo(HaveOccurred())
+			defer wake.Close()
+			Eventually(done, 2*time.Second).Should(Receive(MatchError("listener broke")))
+		})
 	})
 
 	It("stops cleanly when the context is cancelled", func() {

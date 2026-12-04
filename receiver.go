@@ -9,10 +9,13 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
@@ -24,6 +27,9 @@ const (
 
 	maxLengthDigits = 10
 )
+
+// Accept errors that clear on their own, such as running out of file descriptors.
+var retryAccept = []syscall.Errno{syscall.EMFILE, syscall.ENFILE, syscall.ENOBUFS, syscall.ENOMEM, syscall.ECONNABORTED}
 
 type ReceiverOptions struct {
 	Address        string
@@ -155,6 +161,9 @@ func (r *Receiver) runStream(ctx context.Context) error {
 	slots := make(chan struct{}, max(r.opts.MaxConns, 0))
 	var wg sync.WaitGroup
 	defer wg.Wait()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var delay time.Duration
 	for {
 		if r.opts.MaxConns > 0 {
 			select {
@@ -165,11 +174,25 @@ func (r *Receiver) runStream(ctx context.Context) error {
 		}
 		conn, err := listener.Accept()
 		if err != nil {
+			if r.opts.MaxConns > 0 {
+				<-slots
+			}
 			if shuttingDown(ctx, err) {
 				return nil
 			}
-			return err
+			if !slices.ContainsFunc(retryAccept, func(e syscall.Errno) bool { return errors.Is(err, e) }) {
+				return err
+			}
+			delay = min(max(2*delay, 5*time.Millisecond), time.Second)
+			r.logger.Warn("syslog receiver: accept failed, retrying", "error", err, "delay", delay)
+			select {
+			case <-time.After(delay):
+			case <-ctx.Done():
+				return nil
+			}
+			continue
 		}
+		delay = 0
 		wg.Go(func() {
 			defer func() {
 				_ = conn.Close()
