@@ -775,6 +775,59 @@ var _ = Describe("Relay", func() {
 		Consistently(out.String, 100*time.Millisecond).Should(Equal(before))
 	})
 
+	It("starts no target after Shutdown", func() {
+		relay := NewRelay(RelayOptions{AppName: "test"})
+		relay.Shutdown(time.Second)
+		relay.SetTargets([]Target{"tcp://127.0.0.1:1"})
+		relay.mu.Lock()
+		defer relay.mu.Unlock()
+		Expect(relay.conns).To(BeEmpty())
+	})
+
+	It("counts the records queued for a removed target as dropped", func() {
+		dead, err := net.Listen("tcp", "127.0.0.1:0")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(dead.Close()).To(Succeed())
+		meter, sum := newMetrics()
+		relay := newRelay(Target("tcp://"+dead.Addr().String()), func(o *RelayOptions) {
+			o.FailureCooldown = time.Minute
+			o.Meter = meter
+		})
+		defer relay.Shutdown(time.Second)
+
+		for range 3 {
+			relay.Record(FacilityLocal0, SeverityInfo, "stranded")
+		}
+		time.Sleep(100 * time.Millisecond)
+		relay.SetTargets(nil)
+		Eventually(func() int64 {
+			return sum("syslog.dropped", attribute.String(AttrErrorType, DropTargetRemoved))
+		}).Should(Equal(int64(3)))
+	})
+
+	It("accounts for every record recorded during Shutdown", func() {
+		recv, _, stop := startReceiver("tcp://127.0.0.1:0")
+		defer stop()
+		for range 20 {
+			meter, sum := newMetrics()
+			relay := newRelay(targetFor(recv.Addr(), "tcp"), func(o *RelayOptions) {
+				o.Stdout = nil
+				o.Meter = meter
+			})
+			var wg sync.WaitGroup
+			for range 8 {
+				wg.Go(func() {
+					for range 50 {
+						relay.Record(FacilityLocal0, SeverityInfo, "racing")
+					}
+				})
+			}
+			relay.Shutdown(5 * time.Second)
+			wg.Wait()
+			Expect(sum("syslog.forwarded") + sum("syslog.dropped")).To(Equal(int64(400)))
+		}
+	})
+
 	It("replaces targets without disturbing the survivors", func() {
 		first, gotFirst, stopFirst := startReceiver("tcp://127.0.0.1:0")
 		defer stopFirst()

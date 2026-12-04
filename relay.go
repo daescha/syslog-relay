@@ -36,6 +36,7 @@ const (
 	DropTargetQueueFull     = "target_queue_full"
 	DropSendFailed          = "send_failed"
 	DropShutdownUnreachable = "shutdown_unreachable"
+	DropTargetRemoved       = "target_removed"
 )
 
 const (
@@ -98,9 +99,12 @@ type Relay struct {
 
 	queue    chan record
 	shutdown chan struct{}
+	stop     chan struct{}
 	drained  chan struct{}
 	closing  atomic.Bool
-	seq      atomic.Uint64
+	// Shutdown takes it exclusively once closing is set, so no enqueue is still in flight when fanout drains.
+	gate sync.RWMutex
+	seq  atomic.Uint64
 
 	mu    sync.Mutex
 	conns map[Target]*conn
@@ -124,6 +128,7 @@ func NewRelay(opts RelayOptions) *Relay {
 		pid:       os.Getpid(),
 		queue:     make(chan record, opts.QueueDepth),
 		shutdown:  make(chan struct{}),
+		stop:      make(chan struct{}),
 		drained:   make(chan struct{}),
 		conns:     map[Target]*conn{},
 		forwarded: forwarded,
@@ -151,6 +156,8 @@ func (r *Relay) Forward(m Message) {
 }
 
 func (r *Relay) enqueue(rec record) {
+	r.gate.RLock()
+	defer r.gate.RUnlock()
 	if r.closing.Load() {
 		r.drop(DropRelayClosing, nil, 1)
 		return
@@ -163,6 +170,10 @@ func (r *Relay) enqueue(rec record) {
 
 func (r *Relay) SetTargets(targets []Target) {
 	r.mu.Lock()
+	if r.closing.Load() {
+		r.mu.Unlock()
+		return
+	}
 	next := make(map[Target]*conn, len(targets))
 	for _, t := range targets {
 		if _, ok := next[t]; ok {
@@ -194,6 +205,9 @@ func (r *Relay) Shutdown(timeout time.Duration) {
 	defer cancel()
 
 	close(r.shutdown)
+	r.gate.Lock()
+	close(r.stop)
+	r.gate.Unlock()
 	select {
 	case <-r.drained:
 	case <-ctx.Done():
@@ -357,7 +371,7 @@ func (r *Relay) fanout() {
 		select {
 		case rec := <-r.queue:
 			r.emit(rec)
-		case <-r.shutdown:
+		case <-r.stop:
 			for {
 				select {
 				case rec := <-r.queue:
@@ -383,13 +397,8 @@ func (r *Relay) emit(rec record) {
 	}
 
 	r.mu.Lock()
-	conns := make([]*conn, 0, len(r.conns))
+	defer r.mu.Unlock()
 	for _, c := range r.conns {
-		conns = append(conns, c)
-	}
-	r.mu.Unlock()
-
-	for _, c := range conns {
 		if !offer(r, c.queue, &rec) {
 			r.drop(DropTargetQueueFull, &c.target, 1)
 		}
@@ -452,6 +461,22 @@ func (c *conn) run(ctx context.Context, r *Relay) {
 	defer close(c.done)
 	defer c.tr.close()
 	var held *record
+	defer func() {
+		if ctx.Err() == nil {
+			return
+		}
+		reason := DropTargetRemoved
+		if r.closing.Load() {
+			reason = DropShutdownUnreachable
+		}
+		n := len(c.queue)
+		if held != nil {
+			n++
+		}
+		if n > 0 {
+			r.drop(reason, &c.target, n)
+		}
+	}()
 	for {
 		if held == nil {
 			select {
