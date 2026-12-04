@@ -17,6 +17,8 @@ import (
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
@@ -78,6 +80,39 @@ func startReceiver(address string, opts ...func(*ReceiverOptions)) (*Receiver, *
 		cancel()
 		Eventually(done).Should(Receive(BeNil()))
 	}
+}
+
+func newMetrics() (metric.Meter, func(name string, attrs ...attribute.KeyValue) int64) {
+	reader := sdkmetric.NewManualReader()
+	sum := func(name string, attrs ...attribute.KeyValue) int64 {
+		var rm metricdata.ResourceMetrics
+		Expect(reader.Collect(context.Background(), &rm)).To(Succeed())
+		var total int64
+		for _, sm := range rm.ScopeMetrics {
+			for _, m := range sm.Metrics {
+				data, ok := m.Data.(metricdata.Sum[int64])
+				if !ok || m.Name != name {
+					continue
+				}
+				for _, dp := range data.DataPoints {
+					if matchesAll(dp.Attributes, attrs) {
+						total += dp.Value
+					}
+				}
+			}
+		}
+		return total
+	}
+	return sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)).Meter("test"), sum
+}
+
+func matchesAll(set attribute.Set, attrs []attribute.KeyValue) bool {
+	for _, kv := range attrs {
+		if v, ok := set.Value(kv.Key); !ok || v != kv.Value {
+			return false
+		}
+	}
+	return true
 }
 
 var _ = Describe("Target", func() {
@@ -742,6 +777,37 @@ var _ = Describe("Relay", func() {
 
 		relay.Record(FacilityLocal0, SeverityInfo, "after the close")
 		Eventually(lines, 5*time.Second).Should(Receive(ContainSubstring("after the close")))
+	})
+
+	It("caps a udp record at the datagram limit", func() {
+		recv, got, stop := startReceiver("udp://127.0.0.1:0", func(o *ReceiverOptions) { o.MaxMessageSize = 1 << 20 })
+		defer stop()
+
+		relay := newRelay(targetFor(recv.Addr(), "udp"), func(o *RelayOptions) { o.MaxMessageSize = 1 << 20 })
+		defer relay.Shutdown(2 * time.Second)
+
+		relay.Record(FacilityLocal0, SeverityInfo, strings.Repeat("x", 70000))
+		Eventually(got.all).Should(HaveLen(1))
+		Expect(len(got.all()[0].Message)).To(BeNumerically("<", 65507))
+	})
+
+	It("drops a record the target can never take and moves on", func() {
+		path := filepath.Join(GinkgoT().TempDir(), "gram.sock")
+		_, got, stop := startReceiver("unixgram://"+path, func(o *ReceiverOptions) { o.MaxMessageSize = 1 << 20 })
+		defer stop()
+		meter, sum := newMetrics()
+
+		relay := newRelay(Target("unixgram://"+path), func(o *RelayOptions) {
+			o.MaxMessageSize = 1 << 20
+			o.FailureCooldown = time.Minute
+			o.Meter = meter
+		})
+		defer relay.Shutdown(2 * time.Second)
+
+		relay.Record(FacilityLocal0, SeverityInfo, strings.Repeat("x", 512<<10))
+		relay.Record(FacilityLocal0, SeverityInfo, "small")
+		Eventually(got.all).Should(ContainElement(HaveField("Message", "small")))
+		Expect(sum("syslog.dropped", attribute.String(AttrErrorType, DropSendFailed))).To(Equal(int64(1)))
 	})
 
 	It("octet-counts frames on a unix stream target", func() {

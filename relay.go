@@ -3,6 +3,7 @@ package syslogrelay
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -43,8 +45,10 @@ const (
 
 const (
 	DefaultMaxMessageSize = 65536
-	DefaultQueueDepth     = 4096
-	DefaultFullTimeout    = 5 * time.Second
+	// Largest payload of one IPv4 udp datagram.
+	maxUDPPayload      = 65507
+	DefaultQueueDepth  = 4096
+	DefaultFullTimeout = 5 * time.Second
 
 	DefaultDialTimeout     = 2 * time.Second
 	DefaultFailureCooldown = time.Second
@@ -279,10 +283,10 @@ func offer[T any](r *Relay, ch chan T, v T) bool {
 	}
 }
 
-func (r *Relay) line(rec record) []byte {
+func (r *Relay) line(rec record, limit int) []byte {
 	m := rec.msg
 	m.Data = withSequence(m.Data, rec.seq)
-	return r.terminate(m.Marshal())
+	return terminate(m.Marshal(), limit)
 }
 
 // A receiver spots a lost record as a gap, so every record carries a sequence. It leads an existing
@@ -305,15 +309,15 @@ func withSequence(data string, seq uint64) string {
 
 func (r *Relay) bsdLine(rec record) []byte {
 	m := rec.msg
-	return r.terminate(fmt.Appendf(nil, "%s %s %s[%s]: %s",
+	return terminate(fmt.Appendf(nil, "%s %s %s[%s]: %s",
 		m.Timestamp.UTC().Format("Jan _2 15:04:05"),
-		orNil(m.Hostname), orNil(m.AppName), orNil(m.ProcID), m.Message))
+		orNil(m.Hostname), orNil(m.AppName), orNil(m.ProcID), m.Message), r.opts.MaxMessageSize)
 }
 
-func (r *Relay) terminate(b []byte) []byte {
+func terminate(b []byte, limit int) []byte {
 	// The newline counts towards the limit, so the frame fits a receiver with the same MaxMessageSize.
-	if len(b) >= r.opts.MaxMessageSize {
-		b = truncate(b[:r.opts.MaxMessageSize-1])
+	if len(b) >= limit {
+		b = truncate(b[:limit-1])
 	}
 	return append(b, '\n')
 }
@@ -349,7 +353,7 @@ func (r *Relay) fanout() {
 }
 
 func (r *Relay) emit(rec record) {
-	line := r.line(rec)
+	line := r.line(rec, r.opts.MaxMessageSize)
 	if r.opts.Stdout != nil {
 		stdoutLine := line
 		if r.opts.StdoutBSD {
@@ -441,7 +445,10 @@ func (c *conn) run(ctx context.Context, r *Relay) {
 			case held = <-c.queue:
 			}
 		}
-		if c.deliver(ctx, r, held) {
+		if err := c.deliver(ctx, r, held); err == nil || errors.Is(err, syscall.EMSGSIZE) {
+			if err != nil {
+				r.drop(DropSendFailed, &c.target, 1)
+			}
 			held = nil
 			continue
 		}
@@ -467,8 +474,11 @@ func (c *conn) drain(ctx context.Context, r *Relay, held *record) {
 			}
 		}
 		held = nil
-		if !c.deliver(ctx, r, rec) {
+		if err := c.deliver(ctx, r, rec); err != nil {
 			r.drop(DropSendFailed, &c.target, 1)
+			if errors.Is(err, syscall.EMSGSIZE) {
+				continue
+			}
 			if remaining := len(c.queue); remaining > 0 {
 				r.drop(DropShutdownUnreachable, &c.target, remaining)
 			}
@@ -477,7 +487,7 @@ func (c *conn) drain(ctx context.Context, r *Relay, held *record) {
 	}
 }
 
-func (c *conn) deliver(ctx context.Context, r *Relay, rec *record) bool {
+func (c *conn) deliver(ctx context.Context, r *Relay, rec *record) error {
 	established := c.tr.open()
 	err := c.tr.send(ctx, rec)
 	// A peer that caps connection duration only surfaces the close at the next write; redial and resend.
@@ -486,10 +496,10 @@ func (c *conn) deliver(ctx context.Context, r *Relay, rec *record) bool {
 	}
 	if err != nil {
 		c.logFailure(r, err)
-		return false
+		return err
 	}
 	r.forwarded.Add(ctx, 1, metric.WithAttributes(attribute.String(AttrTarget, c.target.Address())))
-	return true
+	return nil
 }
 
 func (c *syslogTransport) open() bool { return c.net != nil }
@@ -503,7 +513,11 @@ func (c *syslogTransport) close() {
 
 func (c *syslogTransport) send(ctx context.Context, rec *record) error {
 	opts := &c.r.opts
-	line := c.r.line(*rec)
+	limit := opts.MaxMessageSize
+	if c.target.Network() == "udp" {
+		limit = min(limit, maxUDPPayload)
+	}
+	line := c.r.line(*rec, limit)
 	if c.net != nil && time.Now().After(c.expires) {
 		_ = c.net.Close()
 		c.net = nil
