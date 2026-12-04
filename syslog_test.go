@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -16,17 +18,72 @@ import (
 	"testing"
 	"time"
 
-	. "github.com/onsi/ginkgo/v2"
-	. "github.com/onsi/gomega"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
-func TestSyslog(t *testing.T) {
-	RegisterFailHandler(Fail)
-	RunSpecs(t, "syslog suite")
+const (
+	waitTimeout = time.Second
+	holdFor     = 100 * time.Millisecond
+	pollEvery   = 10 * time.Millisecond
+)
+
+func eventually(t *testing.T, timeout time.Duration, cond func() bool, what string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out after %v waiting for %s", timeout, what)
+		}
+		time.Sleep(pollEvery)
+	}
+}
+
+func consistently(t *testing.T, d time.Duration, cond func() bool, what string) {
+	t.Helper()
+	for deadline := time.Now().Add(d); ; time.Sleep(pollEvery) {
+		if !cond() {
+			t.Fatalf("%s stopped holding", what)
+		}
+		if time.Now().After(deadline) {
+			return
+		}
+	}
+}
+
+func receive[T any](t *testing.T, ch <-chan T, timeout time.Duration) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(timeout):
+		t.Fatalf("nothing received within %v", timeout)
+		var zero T
+		return zero
+	}
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func wantErr(t *testing.T, err error, sub string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), sub) {
+		t.Errorf("got error %v, want one containing %q", err, sub)
+	}
+}
+
+func check[T comparable](t *testing.T, name string, got, want T) {
+	t.Helper()
+	if got != want {
+		t.Errorf("%s: got %v, want %v", name, got, want)
+	}
 }
 
 type syncWriter struct {
@@ -63,31 +120,62 @@ func (c *collector) all() []Message {
 	return append([]Message(nil), c.msgs...)
 }
 
-func startReceiver(address string, opts ...func(*ReceiverOptions)) (*Receiver, *collector, context.CancelFunc) {
+func (c *collector) waitLen(t *testing.T, n int, timeout time.Duration) {
+	t.Helper()
+	eventually(t, timeout, func() bool { return len(c.all()) == n }, fmt.Sprintf("%d messages", n))
+}
+
+func (c *collector) holdLen(t *testing.T, n int, d time.Duration) {
+	t.Helper()
+	consistently(t, d, func() bool { return len(c.all()) == n }, fmt.Sprintf("%d messages", n))
+}
+
+func (c *collector) has(texts ...string) bool {
+	seen := map[string]bool{}
+	for _, m := range c.all() {
+		seen[m.Message] = true
+	}
+	for _, s := range texts {
+		if !seen[s] {
+			return false
+		}
+	}
+	return true
+}
+
+func startReceiver(t *testing.T, address string, opts ...func(*ReceiverOptions)) (*Receiver, *collector, context.CancelFunc) {
+	t.Helper()
 	c := &collector{}
 	o := ReceiverOptions{Address: address, AppName: "test", Handler: c.handle}
 	for _, fn := range opts {
 		fn(&o)
 	}
 	recv, err := NewReceiver(o)
-	Expect(err).NotTo(HaveOccurred())
+	must(t, err)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- recv.Run(ctx) }()
-	Eventually(recv.Addr).ShouldNot(BeNil())
+	eventually(t, waitTimeout, func() bool { return recv.Addr() != nil }, "the receiver address")
 
 	return recv, c, func() {
 		cancel()
-		Eventually(done).Should(Receive(BeNil()))
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("Run: got %v, want nil", err)
+			}
+		case <-time.After(waitTimeout):
+			t.Errorf("Run did not return within %v", waitTimeout)
+		}
 	}
 }
 
-func newMetrics() (metric.Meter, func(name string, attrs ...attribute.KeyValue) int64) {
+func newMetrics(t *testing.T) (metric.Meter, func(name string, attrs ...attribute.KeyValue) int64) {
 	reader := sdkmetric.NewManualReader()
 	sum := func(name string, attrs ...attribute.KeyValue) int64 {
 		var rm metricdata.ResourceMetrics
-		Expect(reader.Collect(context.Background(), &rm)).To(Succeed())
+		must(t, reader.Collect(context.Background(), &rm))
 		var total int64
 		for _, sm := range rm.ScopeMetrics {
 			for _, m := range sm.Metrics {
@@ -131,251 +219,271 @@ func (l *scriptedListener) Accept() (net.Conn, error) {
 	}
 }
 
-var _ = Describe("Target", func() {
-	It("defaults a bare host to udp and port 514", func() {
-		t := Target("logs.example")
-		Expect(t.Network()).To(Equal("udp"))
-		Expect(t.Address()).To(Equal("logs.example:514"))
+// Unix socket paths are capped near 108 bytes, so t.TempDir with long subtest names is too deep.
+func sockPath(t *testing.T, name string) string {
+	dir, err := os.MkdirTemp("", "syslog")
+	must(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return filepath.Join(dir, name)
+}
+
+func sendFrame(t *testing.T, conn net.Conn, line string) {
+	t.Helper()
+	_, err := fmt.Fprintf(conn, "%d %s", len(line), line)
+	must(t, err)
+}
+
+func TestTarget(t *testing.T) {
+	t.Parallel()
+	t.Run("defaults a bare host to udp and port 514", func(t *testing.T) {
+		tg := Target("logs.example")
+		check(t, "network", tg.Network(), "udp")
+		check(t, "address", tg.Address(), "logs.example:514")
 	})
 
-	It("takes the network from the scheme", func() {
-		Expect(Target("tcp://logs.example:6514").Network()).To(Equal("tcp"))
-		Expect(Target("tcp://logs.example:6514").Address()).To(Equal("logs.example:6514"))
-		Expect(Target("udp://logs.example:601").Network()).To(Equal("udp"))
+	t.Run("takes the network from the scheme", func(t *testing.T) {
+		check(t, "network", Target("tcp://logs.example:6514").Network(), "tcp")
+		check(t, "address", Target("tcp://logs.example:6514").Address(), "logs.example:6514")
+		check(t, "network", Target("udp://logs.example:601").Network(), "udp")
 	})
 
-	It("adds the default port to a bracketed IPv6 host", func() {
-		t := Target("tcp://[::1]")
-		Expect(t.Validate()).To(Succeed())
-		Expect(t.Address()).To(Equal("[::1]:514"))
-		Expect(Target("tcp://[]").Validate()).To(MatchError(ContainSubstring("names no host")))
+	t.Run("adds the default port to a bracketed IPv6 host", func(t *testing.T) {
+		tg := Target("tcp://[::1]")
+		must(t, tg.Validate())
+		check(t, "address", tg.Address(), "[::1]:514")
+		wantErr(t, Target("tcp://[]").Validate(), "names no host")
 	})
 
-	It("reads a bare path as a stream socket", func() {
-		t := Target("/var/run/audit/egress.sock")
-		Expect(t.Network()).To(Equal("unix"))
-		Expect(t.Address()).To(Equal("/var/run/audit/egress.sock"))
+	t.Run("reads a bare path as a stream socket", func(t *testing.T) {
+		tg := Target("/var/run/audit/egress.sock")
+		check(t, "network", tg.Network(), "unix")
+		check(t, "address", tg.Address(), "/var/run/audit/egress.sock")
 	})
 
-	It("takes a datagram socket from the scheme", func() {
-		t := Target("unixgram:///var/run/logging/syslog.sock")
-		Expect(t.Network()).To(Equal("unixgram"))
-		Expect(t.Address()).To(Equal("/var/run/logging/syslog.sock"))
+	t.Run("takes a datagram socket from the scheme", func(t *testing.T) {
+		tg := Target("unixgram:///var/run/logging/syslog.sock")
+		check(t, "network", tg.Network(), "unixgram")
+		check(t, "address", tg.Address(), "/var/run/logging/syslog.sock")
 	})
 
-	It("accepts every form it can dial", func() {
+	t.Run("accepts every form it can dial", func(t *testing.T) {
 		for _, valid := range []Target{
 			"logs.example", "logs.example:601", "tcp://logs.example:601",
 			"udp://logs.example:601", "/var/run/x.sock", "unix:///var/run/x.sock",
 			"unixgram:///var/run/x.sock", "logs.example:1", "logs.example:65535",
 		} {
-			Expect(valid.Validate()).To(Succeed(), string(valid))
+			if err := valid.Validate(); err != nil {
+				t.Errorf("Validate(%q): %v", valid, err)
+			}
 		}
 	})
 
-	It("rejects what it cannot dial", func() {
-		Expect(Target("").Validate()).To(MatchError(ContainSubstring("empty")))
-		Expect(Target("http://logs.example:80").Validate()).To(MatchError(ContainSubstring("use tcp, udp, unix or unixgram")))
-		Expect(Target("logs.example:0").Validate()).To(MatchError(ContainSubstring("want 1..65535")))
-		Expect(Target("logs.example:65536").Validate()).To(MatchError(ContainSubstring("want 1..65535")))
-		Expect(Target("unix://").Validate()).To(MatchError(ContainSubstring("names no socket path")))
+	t.Run("rejects what it cannot dial", func(t *testing.T) {
+		wantErr(t, Target("").Validate(), "empty")
+		wantErr(t, Target("http://logs.example:80").Validate(), "use tcp, udp, unix or unixgram")
+		wantErr(t, Target("logs.example:0").Validate(), "want 1..65535")
+		wantErr(t, Target("logs.example:65536").Validate(), "want 1..65535")
+		wantErr(t, Target("unix://").Validate(), "names no socket path")
 	})
-})
+}
 
-var _ = Describe("Parse", func() {
-	It("reads an RFC5424 line with structured data", func() {
-		m, err := Parse([]byte(`<134>1 2026-08-14T10:11:12.345Z host app 42 msgid [meta sequenceId="7"] hello world`))
-		Expect(err).NotTo(HaveOccurred())
-		Expect(m.Priority).To(Equal(134))
-		Expect(m.Facility).To(Equal(FacilityLocal0))
-		Expect(m.Severity).To(Equal(SeverityInfo))
-		Expect(m.Version).To(Equal(1))
-		Expect(m.Timestamp).To(BeTemporally("==", time.Date(2026, 8, 14, 10, 11, 12, 345000000, time.UTC)))
-		Expect(m.Hostname).To(Equal("host"))
-		Expect(m.AppName).To(Equal("app"))
-		Expect(m.ProcID).To(Equal("42"))
-		Expect(m.MsgID).To(Equal("msgid"))
-		Expect(m.Data).To(Equal(`[meta sequenceId="7"]`))
-		Expect(m.Message).To(Equal("hello world"))
-	})
+func parse(t *testing.T, line string) Message {
+	t.Helper()
+	m, err := Parse([]byte(line))
+	must(t, err)
+	return m
+}
 
-	It("treats dashes as absent values", func() {
-		m, err := Parse([]byte(`<13>1 - - - - - - body`))
-		Expect(err).NotTo(HaveOccurred())
-		Expect(m.Timestamp.IsZero()).To(BeTrue())
-		Expect(m.Hostname).To(BeEmpty())
-		Expect(m.AppName).To(BeEmpty())
-		Expect(m.Data).To(BeEmpty())
-		Expect(m.Message).To(Equal("body"))
-	})
-
-	It("keeps a bracket escaped inside a structured-data value", func() {
-		m, err := Parse([]byte(`<134>1 - h a 1 - [x k="a\]b" j="c d"] tail`))
-		Expect(err).NotTo(HaveOccurred())
-		Expect(m.Data).To(Equal(`[x k="a\]b" j="c d"]`))
-		Expect(m.Message).To(Equal("tail"))
-	})
-
-	It("handles several structured-data elements", func() {
-		m, err := Parse([]byte(`<134>1 - h a 1 - [a x="1"][b y="2"] tail`))
-		Expect(err).NotTo(HaveOccurred())
-		Expect(m.Data).To(Equal(`[a x="1"][b y="2"]`))
-		Expect(m.Message).To(Equal("tail"))
-	})
-
-	It("strips a leading BOM from the message", func() {
-		m, err := Parse([]byte("<134>1 - h a 1 - - \xef\xbb\xbfutf8 body"))
-		Expect(err).NotTo(HaveOccurred())
-		Expect(m.Message).To(Equal("utf8 body"))
-	})
-
-	It("reads an RFC3164 line", func() {
-		m, err := Parse([]byte("<34>Aug 14 10:11:12 myhost myapp[99]: something failed"))
-		Expect(err).NotTo(HaveOccurred())
-		Expect(m.Version).To(Equal(0))
-		Expect(m.Severity).To(Equal(SeverityCritical))
-		Expect(m.Hostname).To(Equal("myhost"))
-		Expect(m.AppName).To(Equal("myapp"))
-		Expect(m.ProcID).To(Equal("99"))
-		Expect(m.Message).To(Equal("something failed"))
-		Expect(m.Timestamp.Month()).To(Equal(time.August))
-		Expect(m.Timestamp.Day()).To(Equal(14))
-	})
-
-	It("dates an RFC3164 stamp ahead of now in the previous year", func() {
-		DeferCleanup(func() { now = time.Now })
+func TestParse(t *testing.T) {
+	t.Run("dates an RFC3164 stamp ahead of now in the previous year", func(t *testing.T) {
+		t.Cleanup(func() { now = time.Now })
 		now = func() time.Time { return time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC) }
 
-		m, err := Parse([]byte("<34>Dec 31 23:00:00 myhost myapp: from last year"))
-		Expect(err).NotTo(HaveOccurred())
-		Expect(m.Timestamp).To(Equal(time.Date(2025, 12, 31, 23, 0, 0, 0, time.UTC)))
+		m := parse(t, "<34>Dec 31 23:00:00 myhost myapp: from last year")
+		check(t, "timestamp", m.Timestamp, time.Date(2025, 12, 31, 23, 0, 0, 0, time.UTC))
 
-		m, err = Parse([]byte("<34>Mar  1 12:00:00 myhost myapp: skewed clock"))
-		Expect(err).NotTo(HaveOccurred())
-		Expect(m.Timestamp.Year()).To(Equal(2026))
+		m = parse(t, "<34>Mar  1 12:00:00 myhost myapp: skewed clock")
+		check(t, "year", m.Timestamp.Year(), 2026)
 	})
 
-	It("reads an RFC3164 line with no pid", func() {
-		m, err := Parse([]byte("<34>Aug  4 10:11:12 myhost myapp: no pid here"))
-		Expect(err).NotTo(HaveOccurred())
-		Expect(m.AppName).To(Equal("myapp"))
-		Expect(m.ProcID).To(BeEmpty())
-		Expect(m.Message).To(Equal("no pid here"))
+	t.Run("reads an RFC5424 line with structured data", func(t *testing.T) {
+		t.Parallel()
+		m := parse(t, `<134>1 2026-08-14T10:11:12.345Z host app 42 msgid [meta sequenceId="7"] hello world`)
+		check(t, "priority", m.Priority, 134)
+		check(t, "facility", m.Facility, FacilityLocal0)
+		check(t, "severity", m.Severity, SeverityInfo)
+		check(t, "version", m.Version, 1)
+		if want := time.Date(2026, 8, 14, 10, 11, 12, 345000000, time.UTC); !m.Timestamp.Equal(want) {
+			t.Errorf("timestamp: got %v, want %v", m.Timestamp, want)
+		}
+		check(t, "hostname", m.Hostname, "host")
+		check(t, "app", m.AppName, "app")
+		check(t, "procid", m.ProcID, "42")
+		check(t, "msgid", m.MsgID, "msgid")
+		check(t, "data", m.Data, `[meta sequenceId="7"]`)
+		check(t, "message", m.Message, "hello world")
 	})
 
-	It("tolerates a trailing newline", func() {
-		m, err := Parse([]byte("<134>1 - h a 1 - - body\n"))
-		Expect(err).NotTo(HaveOccurred())
-		Expect(m.Message).To(Equal("body"))
+	t.Run("treats dashes as absent values", func(t *testing.T) {
+		t.Parallel()
+		m := parse(t, `<13>1 - - - - - - body`)
+		check(t, "zero timestamp", m.Timestamp.IsZero(), true)
+		check(t, "hostname", m.Hostname, "")
+		check(t, "app", m.AppName, "")
+		check(t, "data", m.Data, "")
+		check(t, "message", m.Message, "body")
 	})
 
-	It("accepts the lowest and highest priority", func() {
+	t.Run("keeps a bracket escaped inside a structured-data value", func(t *testing.T) {
+		t.Parallel()
+		m := parse(t, `<134>1 - h a 1 - [x k="a\]b" j="c d"] tail`)
+		check(t, "data", m.Data, `[x k="a\]b" j="c d"]`)
+		check(t, "message", m.Message, "tail")
+	})
+
+	t.Run("handles several structured-data elements", func(t *testing.T) {
+		t.Parallel()
+		m := parse(t, `<134>1 - h a 1 - [a x="1"][b y="2"] tail`)
+		check(t, "data", m.Data, `[a x="1"][b y="2"]`)
+		check(t, "message", m.Message, "tail")
+	})
+
+	t.Run("strips a leading BOM from the message", func(t *testing.T) {
+		t.Parallel()
+		check(t, "message", parse(t, "<134>1 - h a 1 - - \xef\xbb\xbfutf8 body").Message, "utf8 body")
+	})
+
+	t.Run("reads an RFC3164 line", func(t *testing.T) {
+		t.Parallel()
+		m := parse(t, "<34>Aug 14 10:11:12 myhost myapp[99]: something failed")
+		check(t, "version", m.Version, 0)
+		check(t, "severity", m.Severity, SeverityCritical)
+		check(t, "hostname", m.Hostname, "myhost")
+		check(t, "app", m.AppName, "myapp")
+		check(t, "procid", m.ProcID, "99")
+		check(t, "message", m.Message, "something failed")
+		check(t, "month", m.Timestamp.Month(), time.August)
+		check(t, "day", m.Timestamp.Day(), 14)
+	})
+
+	t.Run("reads an RFC3164 line with no pid", func(t *testing.T) {
+		t.Parallel()
+		m := parse(t, "<34>Aug  4 10:11:12 myhost myapp: no pid here")
+		check(t, "app", m.AppName, "myapp")
+		check(t, "procid", m.ProcID, "")
+		check(t, "message", m.Message, "no pid here")
+	})
+
+	t.Run("tolerates a trailing newline", func(t *testing.T) {
+		t.Parallel()
+		check(t, "message", parse(t, "<134>1 - h a 1 - - body\n").Message, "body")
+	})
+
+	t.Run("accepts the lowest and highest priority", func(t *testing.T) {
+		t.Parallel()
 		for line, pri := range map[string]int{"<0>1 - h a 1 - - x": 0, "<191>1 - h a 1 - - x": 191} {
-			m, err := Parse([]byte(line))
-			Expect(err).NotTo(HaveOccurred(), line)
-			Expect(m.Priority).To(Equal(pri))
+			check(t, line, parse(t, line).Priority, pri)
 		}
 	})
 
-	It("reads an RFC3164 line that ends after the timestamp", func() {
-		m, err := Parse([]byte("<34>Aug 14 10:11:12"))
-		Expect(err).NotTo(HaveOccurred())
-		Expect(m.Timestamp.Day()).To(Equal(14))
-		Expect(m.Message).To(BeEmpty())
+	t.Run("reads an RFC3164 line that ends after the timestamp", func(t *testing.T) {
+		t.Parallel()
+		m := parse(t, "<34>Aug 14 10:11:12")
+		check(t, "day", m.Timestamp.Day(), 14)
+		check(t, "message", m.Message, "")
 	})
 
-	It("reads a bare version digit as an RFC3164 hostname", func() {
-		m, err := Parse([]byte("<13>1"))
-		Expect(err).NotTo(HaveOccurred())
-		Expect(m.Hostname).To(Equal("1"))
+	t.Run("reads a bare version digit as an RFC3164 hostname", func(t *testing.T) {
+		t.Parallel()
+		check(t, "hostname", parse(t, "<13>1").Hostname, "1")
 	})
 
-	It("needs a name before the colon or bracket of an RFC3164 tag", func() {
-		m, err := Parse([]byte("<34>Aug 14 10:11:12 myhost :no tag"))
-		Expect(err).NotTo(HaveOccurred())
-		Expect(m.AppName).To(BeEmpty())
-		Expect(m.Message).To(Equal(":no tag"))
+	t.Run("needs a name before the colon or bracket of an RFC3164 tag", func(t *testing.T) {
+		t.Parallel()
+		m := parse(t, "<34>Aug 14 10:11:12 myhost :no tag")
+		check(t, "app", m.AppName, "")
+		check(t, "message", m.Message, ":no tag")
 
-		m, err = Parse([]byte("<34>Aug 14 10:11:12 myhost [7]: no app"))
-		Expect(err).NotTo(HaveOccurred())
-		Expect(m.AppName).To(Equal("[7]"))
-		Expect(m.ProcID).To(BeEmpty())
+		m = parse(t, "<34>Aug 14 10:11:12 myhost [7]: no app")
+		check(t, "app", m.AppName, "[7]")
+		check(t, "procid", m.ProcID, "")
 	})
 
-	DescribeTable("rejects malformed input",
-		func(line string) {
-			_, err := Parse([]byte(line))
-			Expect(err).To(HaveOccurred())
-		},
-		Entry("no priority", "plain text"),
-		Entry("unterminated priority", "<134 1 - - - - - - x"),
-		Entry("priority out of range", "<999>1 - - - - - - x"),
-		Entry("priority just above range", "<192>1 - - - - - - x"),
-		Entry("empty priority", "<>1 - - - - - - x"),
-		Entry("non-numeric priority", "<abc>1 - - - - - - x"),
-		Entry("unterminated structured data", `<134>1 - h a 1 - [x k="v"`),
-		Entry("bad 5424 timestamp", "<134>1 not-a-time h a 1 - x"),
-	)
-})
+	for _, tc := range []struct{ name, line string }{
+		{"no priority", "plain text"},
+		{"unterminated priority", "<134 1 - - - - - - x"},
+		{"priority out of range", "<999>1 - - - - - - x"},
+		{"priority just above range", "<192>1 - - - - - - x"},
+		{"empty priority", "<>1 - - - - - - x"},
+		{"non-numeric priority", "<abc>1 - - - - - - x"},
+		{"unterminated structured data", `<134>1 - h a 1 - [x k="v"`},
+		{"bad 5424 timestamp", "<134>1 not-a-time h a 1 - x"},
+	} {
+		t.Run("rejects malformed input/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			if _, err := Parse([]byte(tc.line)); err == nil {
+				t.Errorf("Parse(%q): got nil error, want one", tc.line)
+			}
+		})
+	}
+}
 
-var _ = Describe("Receiver", func() {
-	It("requires an address and a handler", func() {
+func TestReceiver(t *testing.T) {
+	t.Run("requires an address and a handler", func(t *testing.T) {
 		_, err := NewReceiver(ReceiverOptions{Handler: func(context.Context, Message) {}})
-		Expect(err).To(MatchError(ContainSubstring("address is required")))
+		wantErr(t, err, "address is required")
 
 		_, err = NewReceiver(ReceiverOptions{Address: "tcp://127.0.0.1:0"})
-		Expect(err).To(MatchError(ContainSubstring("handler is required")))
+		wantErr(t, err, "handler is required")
 	})
 
-	Context("over mTLS", func() {
+	t.Run("over mTLS", func(t *testing.T) {
 		pki := newTestPKI()
 		sender := "sender"
-		start := func() (*Receiver, *collector, context.CancelFunc) {
-			return startReceiver("tcp://127.0.0.1:0", func(o *ReceiverOptions) {
+		start := func(t *testing.T) (*Receiver, *collector, context.CancelFunc) {
+			return startReceiver(t, "tcp://127.0.0.1:0", func(o *ReceiverOptions) {
 				o.TLS = pki.server("receiver", sender)
 			})
 		}
 		dial := func(recv *Receiver, id string) (*tls.Conn, error) {
-			cfg := pki.client(id, "receiver")
-			conn, err := tls.Dial("tcp", recv.Addr().String(), cfg)
+			conn, err := tls.Dial("tcp", recv.Addr().String(), pki.client(id, "receiver"))
 			if err == nil {
 				err = conn.Handshake()
 			}
 			return conn, err
 		}
 
-		It("accepts frames from the allowed peer", func() {
-			recv, got, stop := start()
+		t.Run("accepts frames from the allowed peer", func(t *testing.T) {
+			recv, got, stop := start(t)
 			defer stop()
 
 			conn, err := dial(recv, sender)
-			Expect(err).NotTo(HaveOccurred())
+			must(t, err)
 			defer conn.Close()
 
-			line := "<134>1 - h a 1 - - secured"
-			_, err = fmt.Fprintf(conn, "%d %s", len(line), line)
-			Expect(err).NotTo(HaveOccurred())
-			Eventually(got.all).Should(HaveLen(1))
-			Expect(got.all()[0].Message).To(Equal("secured"))
+			sendFrame(t, conn, "<134>1 - h a 1 - - secured")
+			got.waitLen(t, 1, waitTimeout)
+			check(t, "message", got.all()[0].Message, "secured")
 		})
 
-		It("closes a connection that never completes the handshake", func() {
-			recv, _, stop := startReceiver("tcp://127.0.0.1:0", func(o *ReceiverOptions) {
+		t.Run("closes a connection that never completes the handshake", func(t *testing.T) {
+			recv, _, stop := startReceiver(t, "tcp://127.0.0.1:0", func(o *ReceiverOptions) {
 				o.TLS = pki.server("receiver", sender)
 				o.HandshakeTimeout = 100 * time.Millisecond
 			})
 			defer stop()
 
 			conn, err := net.Dial("tcp", recv.Addr().String())
-			Expect(err).NotTo(HaveOccurred())
+			must(t, err)
 			defer conn.Close()
-			Expect(conn.SetReadDeadline(time.Now().Add(3 * time.Second))).To(Succeed())
-			_, err = conn.Read(make([]byte, 1))
-			Expect(err).To(MatchError(io.EOF))
+			must(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
+			if _, err = conn.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+				t.Errorf("read: got %v, want %v", err, io.EOF)
+			}
 		})
 
-		It("drops frames from any other peer", func() {
-			recv, got, stop := start()
+		t.Run("drops frames from any other peer", func(t *testing.T) {
+			recv, got, stop := start(t)
 			defer stop()
 
 			conn, err := dial(recv, "intruder")
@@ -385,100 +493,92 @@ var _ = Describe("Receiver", func() {
 				_, err = conn.Read(make([]byte, 1))
 				_ = conn.Close()
 			}
-			Expect(err).To(HaveOccurred())
-			Consistently(got.all, 200*time.Millisecond).Should(BeEmpty())
+			if err == nil {
+				t.Error("intruder: got nil error, want one")
+			}
+			got.holdLen(t, 0, 200*time.Millisecond)
 		})
 	})
 
-	It("holds connections beyond MaxConns until one closes", func() {
-		recv, got, stop := startReceiver("tcp://127.0.0.1:0", func(o *ReceiverOptions) { o.MaxConns = 1 })
+	t.Run("holds connections beyond MaxConns until one closes", func(t *testing.T) {
+		recv, got, stop := startReceiver(t, "tcp://127.0.0.1:0", func(o *ReceiverOptions) { o.MaxConns = 1 })
 		defer stop()
 
-		send := func(conn net.Conn, msg string) {
-			line := "<134>1 - h a 1 - - " + msg
-			_, err := fmt.Fprintf(conn, "%d %s", len(line), line)
-			Expect(err).NotTo(HaveOccurred())
-		}
 		first, err := net.Dial("tcp", recv.Addr().String())
-		Expect(err).NotTo(HaveOccurred())
-		send(first, "first")
-		Eventually(got.all).Should(HaveLen(1))
+		must(t, err)
+		sendFrame(t, first, "<134>1 - h a 1 - - first")
+		got.waitLen(t, 1, waitTimeout)
 
 		second, err := net.Dial("tcp", recv.Addr().String())
-		Expect(err).NotTo(HaveOccurred())
+		must(t, err)
 		defer second.Close()
-		send(second, "second")
-		Consistently(got.all, 200*time.Millisecond).Should(HaveLen(1))
+		sendFrame(t, second, "<134>1 - h a 1 - - second")
+		got.holdLen(t, 1, 200*time.Millisecond)
 
 		_ = first.Close()
-		Eventually(got.all).Should(HaveLen(2))
+		got.waitLen(t, 2, waitTimeout)
 	})
 
-	It("frees the slot of a client that stays silent past IdleTimeout", func() {
-		recv, got, stop := startReceiver("tcp://127.0.0.1:0", func(o *ReceiverOptions) {
+	t.Run("frees the slot of a client that stays silent past IdleTimeout", func(t *testing.T) {
+		recv, got, stop := startReceiver(t, "tcp://127.0.0.1:0", func(o *ReceiverOptions) {
 			o.MaxConns = 1
 			o.IdleTimeout = 100 * time.Millisecond
 		})
 		defer stop()
 
 		silent, err := net.Dial("tcp", recv.Addr().String())
-		Expect(err).NotTo(HaveOccurred())
+		must(t, err)
 		defer silent.Close()
 		time.Sleep(20 * time.Millisecond)
 
 		talker, err := net.Dial("tcp", recv.Addr().String())
-		Expect(err).NotTo(HaveOccurred())
+		must(t, err)
 		defer talker.Close()
 		_, err = io.WriteString(talker, "<134>1 - h a 1 - - waited\n")
-		Expect(err).NotTo(HaveOccurred())
-		Eventually(got.all, 2*time.Second).Should(HaveLen(1))
+		must(t, err)
+		got.waitLen(t, 1, 2*time.Second)
 	})
 
-	DescribeTable("labels received messages with the socket network",
-		func(scheme string) {
-			meter, sum := newMetrics()
+	for _, scheme := range []string{"unix", "unixgram"} {
+		t.Run("labels received messages with the socket network/"+scheme, func(t *testing.T) {
+			meter, sum := newMetrics(t)
 			received, err := meter.Int64Counter("syslog.received")
-			Expect(err).NotTo(HaveOccurred())
-			path := filepath.Join(GinkgoT().TempDir(), "in.sock")
-			_, got, stop := startReceiver(scheme+"://"+path, func(o *ReceiverOptions) { o.Received = received })
+			must(t, err)
+			path := sockPath(t, "in.sock")
+			_, got, stop := startReceiver(t, scheme+"://"+path, func(o *ReceiverOptions) { o.Received = received })
 			defer stop()
 
 			conn, err := net.Dial(scheme, path)
-			Expect(err).NotTo(HaveOccurred())
+			must(t, err)
 			defer conn.Close()
 			_, err = io.WriteString(conn, "<134>1 - h a 1 - - local\n")
-			Expect(err).NotTo(HaveOccurred())
-			Eventually(got.all).Should(HaveLen(1))
-			Expect(sum("syslog.received", attribute.String(AttrTransport, scheme))).To(Equal(int64(1)))
-		},
-		Entry("unix", "unix"),
-		Entry("unixgram", "unixgram"),
-	)
+			must(t, err)
+			got.waitLen(t, 1, waitTimeout)
+			check(t, "received", sum("syslog.received", attribute.String(AttrTransport, scheme)), int64(1))
+		})
+	}
 
-	It("accepts octet-counted frames over tcp", func() {
-		recv, got, stop := startReceiver("tcp://127.0.0.1:0")
+	t.Run("accepts octet-counted frames over tcp", func(t *testing.T) {
+		recv, got, stop := startReceiver(t, "tcp://127.0.0.1:0")
 		defer stop()
 
 		conn, err := net.Dial("tcp", recv.Addr().String())
-		Expect(err).NotTo(HaveOccurred())
+		must(t, err)
 		defer conn.Close()
 
-		line := "<134>1 - h a 1 - - counted"
-		_, err = fmt.Fprintf(conn, "%d %s", len(line), line)
-		Expect(err).NotTo(HaveOccurred())
-
-		Eventually(got.all).Should(HaveLen(1))
-		Expect(got.all()[0].Message).To(Equal("counted"))
+		sendFrame(t, conn, "<134>1 - h a 1 - - counted")
+		got.waitLen(t, 1, waitTimeout)
+		check(t, "message", got.all()[0].Message, "counted")
 	})
 
-	It("counts the connections it holds open", func() {
+	t.Run("counts the connections it holds open", func(t *testing.T) {
 		reader := sdkmetric.NewManualReader()
 		conns, err := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)).Meter("test").
 			Int64UpDownCounter("syslog.connections")
-		Expect(err).NotTo(HaveOccurred())
+		must(t, err)
 		open := func() int64 {
 			var rm metricdata.ResourceMetrics
-			Expect(reader.Collect(context.Background(), &rm)).To(Succeed())
+			must(t, reader.Collect(context.Background(), &rm))
 			for _, sm := range rm.ScopeMetrics {
 				for _, m := range sm.Metrics {
 					if sum, ok := m.Data.(metricdata.Sum[int64]); ok && m.Name == "syslog.connections" {
@@ -488,55 +588,55 @@ var _ = Describe("Receiver", func() {
 			}
 			return -1
 		}
-		recv, got, stop := startReceiver("tcp://127.0.0.1:0", func(o *ReceiverOptions) { o.Connections = conns })
+		recv, got, stop := startReceiver(t, "tcp://127.0.0.1:0", func(o *ReceiverOptions) { o.Connections = conns })
 		defer stop()
 
 		conn, err := net.Dial("tcp", recv.Addr().String())
-		Expect(err).NotTo(HaveOccurred())
+		must(t, err)
 		_, err = io.WriteString(conn, "<134>1 - h a 1 - - hi\n")
-		Expect(err).NotTo(HaveOccurred())
-		Eventually(got.all).Should(HaveLen(1))
-		Expect(open()).To(Equal(int64(1)))
+		must(t, err)
+		got.waitLen(t, 1, waitTimeout)
+		check(t, "open connections", open(), int64(1))
 
-		Expect(conn.Close()).To(Succeed())
-		Eventually(open).Should(Equal(int64(0)))
+		must(t, conn.Close())
+		eventually(t, waitTimeout, func() bool { return open() == 0 }, "zero open connections")
 	})
 
-	It("accepts newline-delimited frames over tcp", func() {
-		recv, got, stop := startReceiver("tcp://127.0.0.1:0")
+	t.Run("accepts newline-delimited frames over tcp", func(t *testing.T) {
+		recv, got, stop := startReceiver(t, "tcp://127.0.0.1:0")
 		defer stop()
 
 		conn, err := net.Dial("tcp", recv.Addr().String())
-		Expect(err).NotTo(HaveOccurred())
+		must(t, err)
 		defer conn.Close()
 
 		_, err = io.WriteString(conn, "<134>1 - h a 1 - - first\n<134>1 - h a 1 - - second\n")
-		Expect(err).NotTo(HaveOccurred())
+		must(t, err)
 
-		Eventually(got.all).Should(HaveLen(2))
-		Expect(got.all()[0].Message).To(Equal("first"))
-		Expect(got.all()[1].Message).To(Equal("second"))
+		got.waitLen(t, 2, waitTimeout)
+		check(t, "first", got.all()[0].Message, "first")
+		check(t, "second", got.all()[1].Message, "second")
 	})
 
-	It("accepts datagrams over udp", func() {
-		recv, got, stop := startReceiver("udp://127.0.0.1:0")
+	t.Run("accepts datagrams over udp", func(t *testing.T) {
+		recv, got, stop := startReceiver(t, "udp://127.0.0.1:0")
 		defer stop()
 
 		conn, err := net.Dial("udp", recv.Addr().String())
-		Expect(err).NotTo(HaveOccurred())
+		must(t, err)
 		defer conn.Close()
 
 		_, err = io.WriteString(conn, "<134>1 - h a 1 - - datagram")
-		Expect(err).NotTo(HaveOccurred())
+		must(t, err)
 
-		Eventually(got.all).Should(HaveLen(1))
-		Expect(got.all()[0].Message).To(Equal("datagram"))
+		got.waitLen(t, 1, waitTimeout)
+		check(t, "message", got.all()[0].Message, "datagram")
 	})
 
-	It("reports an unparseable frame without dropping the connection state", func() {
+	t.Run("reports an unparseable frame without dropping the connection state", func(t *testing.T) {
 		var invalid []error
 		var mu sync.Mutex
-		recv, got, stop := startReceiver("udp://127.0.0.1:0", func(o *ReceiverOptions) {
+		recv, got, stop := startReceiver(t, "udp://127.0.0.1:0", func(o *ReceiverOptions) {
 			o.OnInvalid = func(err error, _ []byte) {
 				mu.Lock()
 				defer mu.Unlock()
@@ -546,101 +646,104 @@ var _ = Describe("Receiver", func() {
 		defer stop()
 
 		conn, err := net.Dial("udp", recv.Addr().String())
-		Expect(err).NotTo(HaveOccurred())
+		must(t, err)
 		defer conn.Close()
 
 		_, err = io.WriteString(conn, "this is not syslog")
-		Expect(err).NotTo(HaveOccurred())
+		must(t, err)
 
-		Eventually(func() int {
+		eventually(t, waitTimeout, func() bool {
 			mu.Lock()
 			defer mu.Unlock()
-			return len(invalid)
-		}).Should(Equal(1))
-		Expect(got.all()).To(BeEmpty())
+			return len(invalid) == 1
+		}, "one invalid frame")
+		check(t, "messages", len(got.all()), 0)
 	})
 
-	It("refuses a counted frame larger than the limit", func() {
-		recv, got, stop := startReceiver("tcp://127.0.0.1:0", func(o *ReceiverOptions) {
+	t.Run("refuses a counted frame larger than the limit", func(t *testing.T) {
+		recv, got, stop := startReceiver(t, "tcp://127.0.0.1:0", func(o *ReceiverOptions) {
 			o.MaxMessageSize = 64
 		})
 		defer stop()
 
 		conn, err := net.Dial("tcp", recv.Addr().String())
-		Expect(err).NotTo(HaveOccurred())
+		must(t, err)
 		defer conn.Close()
 
 		_, err = io.WriteString(conn, "100000 <134>1 - h a 1 - - too big")
-		Expect(err).NotTo(HaveOccurred())
+		must(t, err)
 
-		Consistently(got.all, 200*time.Millisecond).Should(BeEmpty())
+		got.holdLen(t, 0, 200*time.Millisecond)
 	})
 
-	Context("when Accept fails", func() {
-		var lis *scriptedListener
-		BeforeEach(func() {
+	t.Run("when Accept fails", func(t *testing.T) {
+		scripted := func(t *testing.T) *scriptedListener {
 			inner, err := net.Listen("tcp", "127.0.0.1:0")
-			Expect(err).NotTo(HaveOccurred())
-			lis = &scriptedListener{Listener: inner, errs: make(chan error, 8)}
-		})
+			must(t, err)
+			return &scriptedListener{Listener: inner, errs: make(chan error, 8)}
+		}
 
-		It("retries a temporary error", func() {
+		t.Run("retries a temporary error", func(t *testing.T) {
+			lis := scripted(t)
 			lis.errs <- syscall.EMFILE
 			lis.errs <- syscall.EMFILE
-			recv, got, stop := startReceiver("", func(o *ReceiverOptions) { o.Listener = lis })
+			recv, got, stop := startReceiver(t, "", func(o *ReceiverOptions) { o.Listener = lis })
 			defer stop()
 
 			conn, err := net.Dial("tcp", recv.Addr().String())
-			Expect(err).NotTo(HaveOccurred())
+			must(t, err)
 			defer conn.Close()
 			_, err = io.WriteString(conn, "<134>1 - h a 1 - - after retry\n")
-			Expect(err).NotTo(HaveOccurred())
-			Eventually(got.all).Should(HaveLen(1))
+			must(t, err)
+			got.waitLen(t, 1, waitTimeout)
 		})
 
-		It("returns a fatal error without waiting on open connections", func() {
+		t.Run("returns a fatal error without waiting on open connections", func(t *testing.T) {
+			lis := scripted(t)
 			recv, err := NewReceiver(ReceiverOptions{Listener: lis, Handler: func(context.Context, Message) {}})
-			Expect(err).NotTo(HaveOccurred())
+			must(t, err)
 			done := make(chan error, 1)
 			go func() { done <- recv.Run(context.Background()) }()
-			Eventually(recv.Addr).ShouldNot(BeNil())
+			eventually(t, waitTimeout, func() bool { return recv.Addr() != nil }, "the receiver address")
 
 			conn, err := net.Dial("tcp", recv.Addr().String())
-			Expect(err).NotTo(HaveOccurred())
+			must(t, err)
 			defer conn.Close()
 			time.Sleep(100 * time.Millisecond)
 			lis.errs <- fmt.Errorf("listener broke")
 			wake, err := net.Dial("tcp", recv.Addr().String())
-			Expect(err).NotTo(HaveOccurred())
+			must(t, err)
 			defer wake.Close()
-			Eventually(done, 2*time.Second).Should(Receive(MatchError("listener broke")))
+			if err := receive(t, done, 2*time.Second); err == nil || err.Error() != "listener broke" {
+				t.Errorf("Run: got %v, want listener broke", err)
+			}
 		})
 	})
 
-	It("stops cleanly when the context is cancelled", func() {
-		_, _, stop := startReceiver("tcp://127.0.0.1:0")
+	t.Run("stops cleanly when the context is cancelled", func(t *testing.T) {
+		_, _, stop := startReceiver(t, "tcp://127.0.0.1:0")
 		stop()
 	})
-})
+}
 
-var _ = Describe("Relay", func() {
-	newRelay := func(target Target, opts ...func(*RelayOptions)) *Relay {
-		o := RelayOptions{AppName: "test", Stdout: io.Discard}
-		for _, fn := range opts {
-			fn(&o)
-		}
-		r := NewRelay(o)
-		r.SetTargets([]Target{target})
-		return r
+func newRelay(target Target, opts ...func(*RelayOptions)) *Relay {
+	o := RelayOptions{AppName: "test", Stdout: io.Discard}
+	for _, fn := range opts {
+		fn(&o)
 	}
+	r := NewRelay(o)
+	r.SetTargets([]Target{target})
+	return r
+}
 
-	targetFor := func(addr net.Addr, protocol string) Target {
-		return Target(strings.ToLower(protocol) + "://" + addr.String())
-	}
+func targetFor(addr net.Addr, protocol string) Target {
+	return Target(strings.ToLower(protocol) + "://" + addr.String())
+}
 
-	It("delivers a record over mTLS to a TLS receiver", func() {
+func TestRelay(t *testing.T) {
+	t.Run("delivers a record over mTLS to a TLS receiver", func(t *testing.T) {
 		pki := newTestPKI()
-		recv, got, stop := startReceiver("tcp://127.0.0.1:0", func(o *ReceiverOptions) {
+		recv, got, stop := startReceiver(t, "tcp://127.0.0.1:0", func(o *ReceiverOptions) {
 			o.TLS = pki.server("receiver", "sender")
 		})
 		defer stop()
@@ -651,12 +754,12 @@ var _ = Describe("Relay", func() {
 		defer relay.Shutdown(2 * time.Second)
 
 		relay.Record(FacilityLocal0, SeverityInfo, "PROTECT over tls")
-		Eventually(got.all).Should(HaveLen(1))
-		Expect(got.all()[0].Message).To(Equal("PROTECT over tls"))
+		got.waitLen(t, 1, waitTimeout)
+		check(t, "message", got.all()[0].Message, "PROTECT over tls")
 	})
 
-	It("delivers a record to a tcp target that the receiver can parse", func() {
-		recv, got, stop := startReceiver("tcp://127.0.0.1:0")
+	t.Run("delivers a record to a tcp target that the receiver can parse", func(t *testing.T) {
+		recv, got, stop := startReceiver(t, "tcp://127.0.0.1:0")
 		defer stop()
 
 		relay := newRelay(targetFor(recv.Addr(), "TCP"))
@@ -664,17 +767,17 @@ var _ = Describe("Relay", func() {
 
 		relay.Record(FacilityLocal0, SeverityInfo, "PROTECT strategy=ssn")
 
-		Eventually(got.all).Should(HaveLen(1))
+		got.waitLen(t, 1, waitTimeout)
 		m := got.all()[0]
-		Expect(m.Message).To(Equal("PROTECT strategy=ssn"))
-		Expect(m.AppName).To(Equal("test"))
-		Expect(m.Severity).To(Equal(SeverityInfo))
-		Expect(m.Facility).To(Equal(FacilityLocal0))
-		Expect(m.Data).To(Equal(`[meta sequenceId="1"]`))
+		check(t, "message", m.Message, "PROTECT strategy=ssn")
+		check(t, "app", m.AppName, "test")
+		check(t, "severity", m.Severity, SeverityInfo)
+		check(t, "facility", m.Facility, FacilityLocal0)
+		check(t, "data", m.Data, `[meta sequenceId="1"]`)
 	})
 
-	It("delivers a record to a udp target", func() {
-		recv, got, stop := startReceiver("udp://127.0.0.1:0")
+	t.Run("delivers a record to a udp target", func(t *testing.T) {
+		recv, got, stop := startReceiver(t, "udp://127.0.0.1:0")
 		defer stop()
 
 		relay := newRelay(targetFor(recv.Addr(), "UDP"))
@@ -682,12 +785,12 @@ var _ = Describe("Relay", func() {
 
 		relay.Record(FacilityAudit, SeverityWarning, "over udp")
 
-		Eventually(got.all).Should(HaveLen(1))
-		Expect(got.all()[0].Message).To(Equal("over udp"))
+		got.waitLen(t, 1, waitTimeout)
+		check(t, "message", got.all()[0].Message, "over udp")
 	})
 
-	It("numbers records in sequence", func() {
-		recv, got, stop := startReceiver("tcp://127.0.0.1:0")
+	t.Run("numbers records in sequence", func(t *testing.T) {
+		recv, got, stop := startReceiver(t, "tcp://127.0.0.1:0")
 		defer stop()
 
 		relay := newRelay(targetFor(recv.Addr(), "TCP"))
@@ -697,35 +800,39 @@ var _ = Describe("Relay", func() {
 			relay.Record(FacilityLocal0, SeverityInfo, fmt.Sprintf("record-%d", i))
 		}
 
-		Eventually(got.all).Should(HaveLen(3))
+		got.waitLen(t, 3, waitTimeout)
 		for i, m := range got.all() {
-			Expect(m.Message).To(Equal(fmt.Sprintf("record-%d", i)))
-			Expect(m.Data).To(Equal(fmt.Sprintf(`[meta sequenceId="%d"]`, i+1)))
+			check(t, "message", m.Message, fmt.Sprintf("record-%d", i))
+			check(t, "data", m.Data, fmt.Sprintf(`[meta sequenceId="%d"]`, i+1))
 		}
 	})
 
-	It("writes the rfc5424 form to stdout by default", func() {
+	t.Run("writes the rfc5424 form to stdout by default", func(t *testing.T) {
 		out := &syncWriter{}
 		relay := NewRelay(RelayOptions{AppName: "test", Stdout: out})
 		defer relay.Shutdown(time.Second)
 
 		relay.Record(FacilityLocal0, SeverityInfo, "to stdout")
-		Eventually(out.String).Should(ContainSubstring("<134>1 "))
-		Expect(out.String()).To(ContainSubstring("to stdout"))
+		eventually(t, waitTimeout, func() bool { return strings.Contains(out.String(), "<134>1 ") }, "an rfc5424 line")
+		if !strings.Contains(out.String(), "to stdout") {
+			t.Errorf("stdout %q lacks the record", out.String())
+		}
 	})
 
-	It("writes the bsd form to stdout when asked", func() {
+	t.Run("writes the bsd form to stdout when asked", func(t *testing.T) {
 		out := &syncWriter{}
 		relay := NewRelay(RelayOptions{AppName: "test", Stdout: out, StdoutBSD: true})
 		defer relay.Shutdown(time.Second)
 
 		relay.Record(FacilityLocal0, SeverityInfo, "bsd style")
-		Eventually(out.String).Should(ContainSubstring("test["))
-		Expect(out.String()).NotTo(ContainSubstring("<134>1 "))
+		eventually(t, waitTimeout, func() bool { return strings.Contains(out.String(), "test[") }, "a bsd line")
+		if strings.Contains(out.String(), "<134>1 ") {
+			t.Errorf("stdout %q holds an rfc5424 line", out.String())
+		}
 	})
 
-	It("truncates a record beyond the maximum size", func() {
-		recv, got, stop := startReceiver("tcp://127.0.0.1:0")
+	t.Run("truncates a record beyond the maximum size", func(t *testing.T) {
+		recv, got, stop := startReceiver(t, "tcp://127.0.0.1:0")
 		defer stop()
 
 		relay := newRelay(targetFor(recv.Addr(), "TCP"), func(o *RelayOptions) {
@@ -735,26 +842,28 @@ var _ = Describe("Relay", func() {
 
 		relay.Record(FacilityLocal0, SeverityInfo, strings.Repeat("x", 500))
 
-		Eventually(got.all).Should(HaveLen(1))
-		Expect(len(got.all()[0].Message)).To(BeNumerically("<", 500))
+		got.waitLen(t, 1, waitTimeout)
+		if n := len(got.all()[0].Message); n >= 500 {
+			t.Errorf("message length: got %d, want < 500", n)
+		}
 	})
 
-	It("truncates a record to a frame the receiver of the same limit accepts", func() {
-		recv, got, stop := startReceiver("tcp://127.0.0.1:0", func(o *ReceiverOptions) { o.MaxMessageSize = 128 })
+	t.Run("truncates a record to a frame the receiver of the same limit accepts", func(t *testing.T) {
+		recv, got, stop := startReceiver(t, "tcp://127.0.0.1:0", func(o *ReceiverOptions) { o.MaxMessageSize = 128 })
 		defer stop()
 
 		relay := newRelay(targetFor(recv.Addr(), "TCP"), func(o *RelayOptions) { o.MaxMessageSize = 128 })
 		defer relay.Shutdown(2 * time.Second)
 
 		relay.Record(FacilityLocal0, SeverityInfo, strings.Repeat("x", 500))
-		Eventually(got.all).Should(HaveLen(1))
+		got.waitLen(t, 1, waitTimeout)
 	})
 
-	It("cuts a record at the maximum size back to a whole rune", func() {
-		Expect(truncate([]byte("a\xc3"))).To(Equal([]byte("a")))
+	t.Run("cuts a record at the maximum size back to a whole rune", func(t *testing.T) {
+		check(t, "truncate", string(truncate([]byte("a\xc3"))), "a")
 	})
 
-	It("drops on a full queue by default rather than blocking", func() {
+	t.Run("drops on a full queue by default rather than blocking", func(t *testing.T) {
 		relay := NewRelay(RelayOptions{AppName: "test", Stdout: io.Discard, QueueDepth: 1})
 		defer relay.Shutdown(time.Second)
 
@@ -765,11 +874,11 @@ var _ = Describe("Relay", func() {
 				relay.Record(FacilityLocal0, SeverityInfo, "flood")
 			}
 		}()
-		Eventually(done, 5*time.Second).Should(BeClosed())
+		receive(t, done, 5*time.Second)
 	})
 
-	It("applies backpressure instead of dropping when asked to block", func() {
-		recv, got, stop := startReceiver("tcp://127.0.0.1:0")
+	t.Run("applies backpressure instead of dropping when asked to block", func(t *testing.T) {
+		recv, got, stop := startReceiver(t, "tcp://127.0.0.1:0")
 		defer stop()
 
 		relay := newRelay(targetFor(recv.Addr(), "TCP"), func(o *RelayOptions) {
@@ -783,11 +892,11 @@ var _ = Describe("Relay", func() {
 		for i := range n {
 			relay.Record(FacilityLocal0, SeverityInfo, fmt.Sprintf("kept-%d", i))
 		}
-		Eventually(got.all, 10*time.Second).Should(HaveLen(n))
+		got.waitLen(t, n, 10*time.Second)
 	})
 
-	It("drains queued records on shutdown", func() {
-		recv, got, stop := startReceiver("tcp://127.0.0.1:0")
+	t.Run("drains queued records on shutdown", func(t *testing.T) {
+		recv, got, stop := startReceiver(t, "tcp://127.0.0.1:0")
 		defer stop()
 
 		relay := newRelay(targetFor(recv.Addr(), "TCP"))
@@ -796,33 +905,33 @@ var _ = Describe("Relay", func() {
 		}
 		relay.Shutdown(5 * time.Second)
 
-		Eventually(got.all, 5*time.Second).Should(HaveLen(20))
+		got.waitLen(t, 20, 5*time.Second)
 	})
 
-	It("counts a record as dropped once it is closing", func() {
+	t.Run("counts a record as dropped once it is closing", func(t *testing.T) {
 		out := &syncWriter{}
 		relay := NewRelay(RelayOptions{AppName: "test", Stdout: out})
 		relay.Shutdown(time.Second)
 
 		before := out.String()
 		relay.Record(FacilityLocal0, SeverityInfo, "after shutdown")
-		Consistently(out.String, 100*time.Millisecond).Should(Equal(before))
+		consistently(t, holdFor, func() bool { return out.String() == before }, "unchanged stdout")
 	})
 
-	It("starts no target after Shutdown", func() {
+	t.Run("starts no target after Shutdown", func(t *testing.T) {
 		relay := NewRelay(RelayOptions{AppName: "test"})
 		relay.Shutdown(time.Second)
 		relay.SetTargets([]Target{"tcp://127.0.0.1:1"})
 		relay.mu.Lock()
 		defer relay.mu.Unlock()
-		Expect(relay.conns).To(BeEmpty())
+		check(t, "conns", len(relay.conns), 0)
 	})
 
-	It("counts the records queued for a removed target as dropped", func() {
+	t.Run("counts the records queued for a removed target as dropped", func(t *testing.T) {
 		dead, err := net.Listen("tcp", "127.0.0.1:0")
-		Expect(err).NotTo(HaveOccurred())
-		Expect(dead.Close()).To(Succeed())
-		meter, sum := newMetrics()
+		must(t, err)
+		must(t, dead.Close())
+		meter, sum := newMetrics(t)
 		relay := newRelay(Target("tcp://"+dead.Addr().String()), func(o *RelayOptions) {
 			o.FailureCooldown = time.Minute
 			o.Meter = meter
@@ -834,16 +943,16 @@ var _ = Describe("Relay", func() {
 		}
 		time.Sleep(100 * time.Millisecond)
 		relay.SetTargets(nil)
-		Eventually(func() int64 {
-			return sum("syslog.dropped", attribute.String(AttrErrorType, DropTargetRemoved))
-		}).Should(Equal(int64(3)))
+		eventually(t, waitTimeout, func() bool {
+			return sum("syslog.dropped", attribute.String(AttrErrorType, DropTargetRemoved)) == 3
+		}, "3 records dropped as target removed")
 	})
 
-	It("accounts for every record recorded during Shutdown", func() {
-		recv, _, stop := startReceiver("tcp://127.0.0.1:0")
+	t.Run("accounts for every record recorded during Shutdown", func(t *testing.T) {
+		recv, _, stop := startReceiver(t, "tcp://127.0.0.1:0")
 		defer stop()
 		for range 20 {
-			meter, sum := newMetrics()
+			meter, sum := newMetrics(t)
 			relay := newRelay(targetFor(recv.Addr(), "tcp"), func(o *RelayOptions) {
 				o.Stdout = nil
 				o.Meter = meter
@@ -858,104 +967,103 @@ var _ = Describe("Relay", func() {
 			}
 			relay.Shutdown(5 * time.Second)
 			wg.Wait()
-			Expect(sum("syslog.forwarded") + sum("syslog.dropped")).To(Equal(int64(400)))
+			check(t, "forwarded+dropped", sum("syslog.forwarded")+sum("syslog.dropped"), int64(400))
 		}
 	})
 
-	It("replaces targets without disturbing the survivors", func() {
-		first, gotFirst, stopFirst := startReceiver("tcp://127.0.0.1:0")
+	t.Run("replaces targets without disturbing the survivors", func(t *testing.T) {
+		first, gotFirst, stopFirst := startReceiver(t, "tcp://127.0.0.1:0")
 		defer stopFirst()
-		second, gotSecond, stopSecond := startReceiver("tcp://127.0.0.1:0")
+		second, gotSecond, stopSecond := startReceiver(t, "tcp://127.0.0.1:0")
 		defer stopSecond()
 
 		relay := newRelay(targetFor(first.Addr(), "TCP"))
 		defer relay.Shutdown(2 * time.Second)
 
 		relay.Record(FacilityLocal0, SeverityInfo, "to first")
-		Eventually(gotFirst.all).Should(HaveLen(1))
+		gotFirst.waitLen(t, 1, waitTimeout)
 
 		relay.SetTargets([]Target{targetFor(second.Addr(), "TCP")})
 		relay.Record(FacilityLocal0, SeverityInfo, "to second")
 
-		Eventually(gotSecond.all).Should(HaveLen(1))
-		Expect(gotSecond.all()[0].Message).To(Equal("to second"))
-		Consistently(gotFirst.all, 200*time.Millisecond).Should(HaveLen(1))
+		gotSecond.waitLen(t, 1, waitTimeout)
+		check(t, "message", gotSecond.all()[0].Message, "to second")
+		gotFirst.holdLen(t, 1, 200*time.Millisecond)
 	})
 
-	It("forwards a parsed message without restamping its origin", func() {
-		recv, got, stop := startReceiver("tcp://127.0.0.1:0")
+	t.Run("forwards a parsed message without restamping its origin", func(t *testing.T) {
+		recv, got, stop := startReceiver(t, "tcp://127.0.0.1:0")
 		defer stop()
 
 		relay := newRelay(targetFor(recv.Addr(), "TCP"))
 		defer relay.Shutdown(2 * time.Second)
 
-		origin, err := Parse([]byte(`<134>1 2024-03-01T04:05:06.000Z grpcpn-0 grpcpn 42 audit [meta ref="7"] PROTECT strategy=ssn`))
-		Expect(err).NotTo(HaveOccurred())
+		origin := parse(t, `<134>1 2024-03-01T04:05:06.000Z grpcpn-0 grpcpn 42 audit [meta ref="7"] PROTECT strategy=ssn`)
 		relay.Forward(origin)
 
-		Eventually(got.all).Should(HaveLen(1))
+		got.waitLen(t, 1, waitTimeout)
 		forwarded := got.all()[0]
-		Expect(forwarded.Data).To(Equal(`[meta sequenceId="1" ref="7"]`))
+		check(t, "data", forwarded.Data, `[meta sequenceId="1" ref="7"]`)
 		forwarded.Data = origin.Data
-		Expect(forwarded).To(Equal(origin))
+		check(t, "forwarded", forwarded, origin)
 	})
 
-	It("stamps the sequence where syslog-ng puts it", func() {
-		recv, got, stop := startReceiver("tcp://127.0.0.1:0")
+	t.Run("stamps the sequence where syslog-ng puts it", func(t *testing.T) {
+		recv, got, stop := startReceiver(t, "tcp://127.0.0.1:0")
 		defer stop()
 
 		relay := newRelay(targetFor(recv.Addr(), "TCP"))
 		defer relay.Shutdown(2 * time.Second)
 
 		for _, data := range []string{"", `[other x="1"]`, `[meta ref="7"][other x="1"]`} {
-			m, err := Parse([]byte(`<134>1 2024-03-01T04:05:06.000Z h app 42 mid ` + orNil(data) + ` body`))
-			Expect(err).NotTo(HaveOccurred())
-			relay.Forward(m)
+			relay.Forward(parse(t, `<134>1 2024-03-01T04:05:06.000Z h app 42 mid `+orNil(data)+` body`))
 		}
 
-		Eventually(got.all).Should(HaveLen(3))
-		Expect(got.all()[0].Data).To(Equal(`[meta sequenceId="1"]`))
-		Expect(got.all()[1].Data).To(Equal(`[other x="1"][meta sequenceId="2"]`))
-		Expect(got.all()[2].Data).To(Equal(`[meta sequenceId="3" ref="7"][other x="1"]`))
+		got.waitLen(t, 3, waitTimeout)
+		all := got.all()
+		check(t, "data 0", all[0].Data, `[meta sequenceId="1"]`)
+		check(t, "data 1", all[1].Data, `[other x="1"][meta sequenceId="2"]`)
+		check(t, "data 2", all[2].Data, `[meta sequenceId="3" ref="7"][other x="1"]`)
 	})
 
-	DescribeTable("stamps the sequence into the meta element",
-		func(data, want string) {
-			Expect(withSequence(data, 9)).To(Equal(want))
-		},
-		Entry("no data", "", `[meta sequenceId="9"]`),
-		Entry("empty meta", `[meta]`, `[meta sequenceId="9"]`),
-		Entry("meta after another element", `[a x="1"][meta ref="7"]`, `[a x="1"][meta sequenceId="9" ref="7"]`),
-		Entry("meta text inside a quoted value", `[x k="a][meta y"]`, `[x k="a][meta y"][meta sequenceId="9"]`),
-		Entry("escaped quote before meta text", `[x k="a\"][meta y"]`, `[x k="a\"][meta y"][meta sequenceId="9"]`),
-		Entry("existing sequence first", `[meta sequenceId="5" ref="7"]`, `[meta sequenceId="9" ref="7"]`),
-		Entry("existing sequence last", `[meta ref="7" sequenceId="5"]`, `[meta sequenceId="9" ref="7"]`),
-		Entry("quoted space in meta", `[meta ref="a b"]`, `[meta sequenceId="9" ref="a b"]`),
-	)
+	for _, tc := range []struct{ name, data, want string }{
+		{"no data", "", `[meta sequenceId="9"]`},
+		{"empty meta", `[meta]`, `[meta sequenceId="9"]`},
+		{"meta after another element", `[a x="1"][meta ref="7"]`, `[a x="1"][meta sequenceId="9" ref="7"]`},
+		{"meta text inside a quoted value", `[x k="a][meta y"]`, `[x k="a][meta y"][meta sequenceId="9"]`},
+		{"escaped quote before meta text", `[x k="a\"][meta y"]`, `[x k="a\"][meta y"][meta sequenceId="9"]`},
+		{"existing sequence first", `[meta sequenceId="5" ref="7"]`, `[meta sequenceId="9" ref="7"]`},
+		{"existing sequence last", `[meta ref="7" sequenceId="5"]`, `[meta sequenceId="9" ref="7"]`},
+		{"quoted space in meta", `[meta ref="a b"]`, `[meta sequenceId="9" ref="a b"]`},
+	} {
+		t.Run("stamps the sequence into the meta element/"+tc.name, func(t *testing.T) {
+			check(t, "withSequence", withSequence(tc.data, 9), tc.want)
+		})
+	}
 
-	It("writes a forwarded message to stdout unchanged", func() {
+	t.Run("writes a forwarded message to stdout unchanged", func(t *testing.T) {
 		out := &syncWriter{}
 		relay := NewRelay(RelayOptions{AppName: "test", Stdout: out})
 		defer relay.Shutdown(time.Second)
 
-		origin, err := Parse([]byte(`<134>1 2024-03-01T04:05:06.000Z grpcpn-0 grpcpn 42 - - forwarded body`))
-		Expect(err).NotTo(HaveOccurred())
-		relay.Forward(origin)
+		relay.Forward(parse(t, `<134>1 2024-03-01T04:05:06.000Z grpcpn-0 grpcpn 42 - - forwarded body`))
 
-		Eventually(out.String).Should(ContainSubstring("forwarded body"))
-		Expect(out.String()).To(ContainSubstring("grpcpn-0 grpcpn 42"))
-		Expect(out.String()).To(ContainSubstring(`[meta sequenceId="1"]`))
+		eventually(t, waitTimeout, func() bool { return strings.Contains(out.String(), "forwarded body") }, "the forwarded body")
+		for _, want := range []string{"grpcpn-0 grpcpn 42", `[meta sequenceId="1"]`} {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("stdout %q lacks %q", out.String(), want)
+			}
+		}
 	})
 
-	It("resends a record the peer refuses after closing an idle connection", func() {
-		path := filepath.Join(GinkgoT().TempDir(), "cycling.sock")
+	t.Run("resends a record the peer refuses after closing an idle connection", func(t *testing.T) {
+		path := sockPath(t, "cycling.sock")
 		listener, err := net.Listen("unix", path)
-		Expect(err).NotTo(HaveOccurred())
+		must(t, err)
 		defer listener.Close()
 
 		lines := make(chan string, 8)
 		go func() {
-			defer GinkgoRecover()
 			for {
 				conn, err := listener.Accept()
 				if err != nil {
@@ -973,29 +1081,35 @@ var _ = Describe("Relay", func() {
 		defer relay.Shutdown(2 * time.Second)
 
 		relay.Record(FacilityLocal0, SeverityInfo, "before the close")
-		Eventually(lines).Should(Receive(ContainSubstring("before the close")))
+		if line := receive(t, lines, waitTimeout); !strings.Contains(line, "before the close") {
+			t.Errorf("got %q, want it to contain %q", line, "before the close")
+		}
 
 		relay.Record(FacilityLocal0, SeverityInfo, "after the close")
-		Eventually(lines, 5*time.Second).Should(Receive(ContainSubstring("after the close")))
+		if line := receive(t, lines, 5*time.Second); !strings.Contains(line, "after the close") {
+			t.Errorf("got %q, want it to contain %q", line, "after the close")
+		}
 	})
 
-	It("caps a udp record at the datagram limit", func() {
-		recv, got, stop := startReceiver("udp://127.0.0.1:0", func(o *ReceiverOptions) { o.MaxMessageSize = 1 << 20 })
+	t.Run("caps a udp record at the datagram limit", func(t *testing.T) {
+		recv, got, stop := startReceiver(t, "udp://127.0.0.1:0", func(o *ReceiverOptions) { o.MaxMessageSize = 1 << 20 })
 		defer stop()
 
 		relay := newRelay(targetFor(recv.Addr(), "udp"), func(o *RelayOptions) { o.MaxMessageSize = 1 << 20 })
 		defer relay.Shutdown(2 * time.Second)
 
 		relay.Record(FacilityLocal0, SeverityInfo, strings.Repeat("x", 70000))
-		Eventually(got.all).Should(HaveLen(1))
-		Expect(len(got.all()[0].Message)).To(BeNumerically("<", 65507))
+		got.waitLen(t, 1, waitTimeout)
+		if n := len(got.all()[0].Message); n >= 65507 {
+			t.Errorf("message length: got %d, want < 65507", n)
+		}
 	})
 
-	It("drops a record the target can never take and moves on", func() {
-		path := filepath.Join(GinkgoT().TempDir(), "gram.sock")
-		_, got, stop := startReceiver("unixgram://"+path, func(o *ReceiverOptions) { o.MaxMessageSize = 1 << 20 })
+	t.Run("drops a record the target can never take and moves on", func(t *testing.T) {
+		path := sockPath(t, "gram.sock")
+		_, got, stop := startReceiver(t, "unixgram://"+path, func(o *ReceiverOptions) { o.MaxMessageSize = 1 << 20 })
 		defer stop()
-		meter, sum := newMetrics()
+		meter, sum := newMetrics(t)
 
 		relay := newRelay(Target("unixgram://"+path), func(o *RelayOptions) {
 			o.MaxMessageSize = 1 << 20
@@ -1006,19 +1120,18 @@ var _ = Describe("Relay", func() {
 
 		relay.Record(FacilityLocal0, SeverityInfo, strings.Repeat("x", 512<<10))
 		relay.Record(FacilityLocal0, SeverityInfo, "small")
-		Eventually(got.all).Should(ContainElement(HaveField("Message", "small")))
-		Expect(sum("syslog.dropped", attribute.String(AttrErrorType, DropSendFailed))).To(Equal(int64(1)))
+		eventually(t, waitTimeout, func() bool { return got.has("small") }, "the small record")
+		check(t, "send-failed drops", sum("syslog.dropped", attribute.String(AttrErrorType, DropSendFailed)), int64(1))
 	})
 
-	It("octet-counts frames on a unix stream target", func() {
-		path := filepath.Join(GinkgoT().TempDir(), "egress.sock")
+	t.Run("octet-counts frames on a unix stream target", func(t *testing.T) {
+		path := sockPath(t, "egress.sock")
 		listener, err := net.Listen("unix", path)
-		Expect(err).NotTo(HaveOccurred())
+		must(t, err)
 		defer listener.Close()
 
 		frames := make(chan string, 1)
 		go func() {
-			defer GinkgoRecover()
 			conn, err := listener.Accept()
 			if err != nil {
 				return
@@ -1033,52 +1146,55 @@ var _ = Describe("Relay", func() {
 		defer relay.Shutdown(2 * time.Second)
 		relay.Record(FacilityLocal0, SeverityInfo, "over a socket")
 
-		var frame string
-		Eventually(frames).Should(Receive(&frame))
+		frame := receive(t, frames, waitTimeout)
 		count, body, ok := strings.Cut(frame, " ")
-		Expect(ok).To(BeTrue())
-		Expect(strconv.Atoi(count)).To(Equal(len(body)))
-		Expect(body).To(ContainSubstring("over a socket"))
+		if !ok {
+			t.Fatalf("frame %q has no octet count", frame)
+		}
+		n, err := strconv.Atoi(count)
+		must(t, err)
+		check(t, "octet count", n, len(body))
+		if !strings.Contains(body, "over a socket") {
+			t.Errorf("body %q lacks the record", body)
+		}
 	})
-})
+}
 
-var _ = Describe("RelayOptions timings", func() {
-	type timing struct {
+func TestRelayOptionsTimings(t *testing.T) {
+	t.Run("keeps the defaults", func(t *testing.T) {
+		check(t, "dial", DefaultDialTimeout, 2*time.Second)
+		check(t, "cooldown", DefaultFailureCooldown, time.Second)
+		check(t, "log", DefaultLogInterval, 30*time.Second)
+		check(t, "age", DefaultMaxConnAge, 20*time.Second)
+		check(t, "write", DefaultWriteTimeout, 10*time.Second)
+	})
+
+	for _, tc := range []struct {
+		name     string
 		field    func(*RelayOptions) *time.Duration
 		fallback time.Duration
-	}
-	timings := map[string]timing{
-		"dial":     {func(o *RelayOptions) *time.Duration { return &o.DialTimeout }, DefaultDialTimeout},
-		"cooldown": {func(o *RelayOptions) *time.Duration { return &o.FailureCooldown }, DefaultFailureCooldown},
-		"log":      {func(o *RelayOptions) *time.Duration { return &o.LogInterval }, DefaultLogInterval},
-		"age":      {func(o *RelayOptions) *time.Duration { return &o.MaxConnAge }, DefaultMaxConnAge},
-		"write":    {func(o *RelayOptions) *time.Duration { return &o.WriteTimeout }, DefaultWriteTimeout},
-	}
-
-	It("keeps the defaults", func() {
-		Expect(DefaultDialTimeout).To(Equal(2 * time.Second))
-		Expect(DefaultFailureCooldown).To(Equal(time.Second))
-		Expect(DefaultLogInterval).To(Equal(30 * time.Second))
-		Expect(DefaultMaxConnAge).To(Equal(20 * time.Second))
-		Expect(DefaultWriteTimeout).To(Equal(10 * time.Second))
-	})
-
-	for name, t := range timings {
-		It("resolves the "+name+" timing as field, then default", func() {
+	}{
+		{"dial", func(o *RelayOptions) *time.Duration { return &o.DialTimeout }, DefaultDialTimeout},
+		{"cooldown", func(o *RelayOptions) *time.Duration { return &o.FailureCooldown }, DefaultFailureCooldown},
+		{"log", func(o *RelayOptions) *time.Duration { return &o.LogInterval }, DefaultLogInterval},
+		{"age", func(o *RelayOptions) *time.Duration { return &o.MaxConnAge }, DefaultMaxConnAge},
+		{"write", func(o *RelayOptions) *time.Duration { return &o.WriteTimeout }, DefaultWriteTimeout},
+	} {
+		t.Run("resolves the "+tc.name+" timing as field, then default", func(t *testing.T) {
 			o := RelayOptions{}
 			o.applyDefaults()
-			Expect(*t.field(&o)).To(Equal(t.fallback))
+			check(t, "default", *tc.field(&o), tc.fallback)
 
 			o = RelayOptions{}
-			*t.field(&o) = 7 * time.Second
+			*tc.field(&o) = 7 * time.Second
 			o.applyDefaults()
-			Expect(*t.field(&o)).To(Equal(7 * time.Second))
+			check(t, "field", *tc.field(&o), 7*time.Second)
 		})
 	}
 
-	It("redials a target once the connection is older than MaxConnAge", func() {
+	t.Run("redials a target once the connection is older than MaxConnAge", func(t *testing.T) {
 		lis, err := net.Listen("tcp", "127.0.0.1:0")
-		Expect(err).NotTo(HaveOccurred())
+		must(t, err)
 		defer lis.Close()
 		var accepted atomic.Int32
 		go func() {
@@ -1095,24 +1211,19 @@ var _ = Describe("RelayOptions timings", func() {
 		relay.SetTargets([]Target{Target("tcp://" + lis.Addr().String())})
 		defer relay.Shutdown(time.Second)
 		relay.Record(FacilityLocal0, SeverityInfo, "first")
-		Eventually(accepted.Load).Should(BeEquivalentTo(1))
+		eventually(t, waitTimeout, func() bool { return accepted.Load() == 1 }, "one accepted connection")
 		relay.Record(FacilityLocal0, SeverityInfo, "young")
-		Consistently(accepted.Load, "5ms").Should(BeEquivalentTo(1))
+		consistently(t, 5*time.Millisecond, func() bool { return accepted.Load() == 1 }, "one accepted connection")
 		time.Sleep(30 * time.Millisecond)
 		relay.Record(FacilityLocal0, SeverityInfo, "old")
-		Eventually(accepted.Load).Should(BeEquivalentTo(2))
+		eventually(t, waitTimeout, func() bool { return accepted.Load() == 2 }, "two accepted connections")
 	})
 
-	Context("with a peer that stops reading", func() {
-		var (
-			lis      net.Listener
-			accepted atomic.Int32
-		)
-		BeforeEach(func() {
-			var err error
-			lis, err = net.Listen("tcp", "127.0.0.1:0")
-			Expect(err).NotTo(HaveOccurred())
-			accepted.Store(0)
+	t.Run("with a peer that stops reading", func(t *testing.T) {
+		stalledPeer := func(t *testing.T) (net.Listener, *atomic.Int32) {
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			must(t, err)
+			accepted := &atomic.Int32{}
 			go func() {
 				var held []net.Conn
 				defer func() {
@@ -1129,29 +1240,32 @@ var _ = Describe("RelayOptions timings", func() {
 					accepted.Add(1)
 				}
 			}()
-			DeferCleanup(func() { _ = lis.Close() })
-		})
+			t.Cleanup(func() { _ = lis.Close() })
+			return lis, accepted
+		}
 		flood := func(relay *Relay) {
 			for range 400 {
 				relay.Record(FacilityLocal0, SeverityInfo, strings.Repeat("x", 60000))
 			}
 		}
 
-		It("redials once a write outlasts WriteTimeout", func() {
+		t.Run("redials once a write outlasts WriteTimeout", func(t *testing.T) {
+			lis, accepted := stalledPeer(t)
 			relay := NewRelay(RelayOptions{AppName: "test", WriteTimeout: 100 * time.Millisecond,
 				FailureCooldown: 10 * time.Millisecond})
 			relay.SetTargets([]Target{Target("tcp://" + lis.Addr().String())})
 			defer relay.Shutdown(time.Second)
 			flood(relay)
-			Eventually(accepted.Load, 5*time.Second).Should(BeNumerically(">=", 2))
+			eventually(t, 5*time.Second, func() bool { return accepted.Load() >= 2 }, "a second connection")
 		})
 
-		It("removes the target without waiting on the write", func() {
+		t.Run("removes the target without waiting on the write", func(t *testing.T) {
+			lis, accepted := stalledPeer(t)
 			relay := NewRelay(RelayOptions{AppName: "test"})
 			relay.SetTargets([]Target{Target("tcp://" + lis.Addr().String())})
 			defer relay.Shutdown(time.Second)
 			flood(relay)
-			Eventually(accepted.Load).Should(BeEquivalentTo(1))
+			eventually(t, waitTimeout, func() bool { return accepted.Load() == 1 }, "one accepted connection")
 			time.Sleep(200 * time.Millisecond)
 
 			done := make(chan struct{})
@@ -1159,104 +1273,102 @@ var _ = Describe("RelayOptions timings", func() {
 				defer close(done)
 				relay.SetTargets(nil)
 			}()
-			Eventually(done, 2*time.Second).Should(BeClosed())
+			receive(t, done, 2*time.Second)
 		})
 	})
 
-	It("keeps a failed record and resends it once the target is back", func() {
+	t.Run("keeps a failed record and resends it once the target is back", func(t *testing.T) {
 		dead, err := net.Listen("tcp", "127.0.0.1:0")
-		Expect(err).NotTo(HaveOccurred())
+		must(t, err)
 		addr := dead.Addr().String()
-		Expect(dead.Close()).To(Succeed())
+		must(t, dead.Close())
 		relay := NewRelay(RelayOptions{AppName: "test", Stdout: io.Discard, FailureCooldown: 10 * time.Millisecond})
 		relay.SetTargets([]Target{Target("tcp://" + addr)})
 		defer relay.Shutdown(time.Second)
 		relay.Record(FacilityLocal0, SeverityInfo, "held")
 		time.Sleep(50 * time.Millisecond)
 
-		_, got, stop := startReceiver("tcp://" + addr)
+		_, got, stop := startReceiver(t, "tcp://"+addr)
 		defer stop()
 		relay.Record(FacilityLocal0, SeverityInfo, "next")
-		Eventually(got.all, "500ms").Should(SatisfyAll(
-			ContainElement(HaveField("Message", "held")), ContainElement(HaveField("Message", "next"))))
+		eventually(t, 500*time.Millisecond, func() bool { return got.has("held", "next") }, "held and next")
 	})
 
-	DescribeTable("keeps delivering to a working target beside a broken one",
-		func(broken func() Target) {
-			recv, got, stop := startReceiver("tcp://127.0.0.1:0")
+	for _, tc := range []struct {
+		name   string
+		broken func(t *testing.T) Target
+	}{
+		{"when the first target refuses connections", func(t *testing.T) Target {
+			dead, err := net.Listen("tcp", "127.0.0.1:0")
+			must(t, err)
+			must(t, dead.Close())
+			return Target("tcp://" + dead.Addr().String())
+		}},
+		{"when the first target's host does not resolve", func(*testing.T) Target {
+			return Target("tcp://syslog.invalid:514")
+		}},
+	} {
+		t.Run("keeps delivering to a working target beside a broken one/"+tc.name, func(t *testing.T) {
+			recv, got, stop := startReceiver(t, "tcp://127.0.0.1:0")
 			defer stop()
 			relay := NewRelay(RelayOptions{AppName: "test", Stdout: io.Discard})
-			relay.SetTargets([]Target{broken(), Target("tcp://" + recv.Addr().String())})
+			relay.SetTargets([]Target{tc.broken(t), Target("tcp://" + recv.Addr().String())})
 			defer relay.Shutdown(time.Second)
 
 			relay.Record(FacilityLocal0, SeverityInfo, "first")
 			relay.Record(FacilityLocal0, SeverityInfo, "second")
-			Eventually(got.all).Should(SatisfyAll(
-				ContainElement(HaveField("Message", "first")), ContainElement(HaveField("Message", "second"))))
-		},
-		Entry("when the first target refuses connections", func() Target {
-			dead, err := net.Listen("tcp", "127.0.0.1:0")
-			Expect(err).NotTo(HaveOccurred())
-			Expect(dead.Close()).To(Succeed())
-			return Target("tcp://" + dead.Addr().String())
-		}),
-		Entry("when the first target's host does not resolve", func() Target {
-			return Target("tcp://syslog.invalid:514")
-		}),
-	)
-})
+			eventually(t, waitTimeout, func() bool { return got.has("first", "second") }, "first and second")
+		})
+	}
+}
 
-var _ = Describe("readFrame", func() {
+func TestReadFrame(t *testing.T) {
+	t.Parallel()
 	read := func(s string, max int) ([]byte, error) {
 		return readFrame(bufio.NewReader(strings.NewReader(s)), max)
 	}
+	frame := func(t *testing.T, s string, max int) string {
+		t.Helper()
+		f, err := read(s, max)
+		must(t, err)
+		return string(f)
+	}
 
-	It("reads a counted frame of exactly the stated length", func() {
-		frame, err := read("5 abcdeleftover", 64)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(string(frame)).To(Equal("abcde"))
+	t.Run("reads a counted frame of exactly the stated length", func(t *testing.T) {
+		check(t, "frame", frame(t, "5 abcdeleftover", 64), "abcde")
 	})
 
-	It("reads a line frame up to the newline", func() {
-		frame, err := read("<13>hello\nnext", 64)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(string(frame)).To(Equal("<13>hello\n"))
+	t.Run("reads a line frame up to the newline", func(t *testing.T) {
+		check(t, "frame", frame(t, "<13>hello\nnext", 64), "<13>hello\n")
 	})
 
-	It("returns a trailing unterminated line at EOF", func() {
-		frame, err := read("<13>no newline", 64)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(string(frame)).To(Equal("<13>no newline"))
+	t.Run("returns a trailing unterminated line at EOF", func(t *testing.T) {
+		check(t, "frame", frame(t, "<13>no newline", 64), "<13>no newline")
 	})
 
-	It("reads counted and line frames of exactly the limit", func() {
-		frame, err := read("16 "+strings.Repeat("x", 16), 16)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(frame).To(HaveLen(16))
-
-		frame, err = read(strings.Repeat("x", 15)+"\n", 16)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(frame).To(HaveLen(16))
+	t.Run("reads counted and line frames of exactly the limit", func(t *testing.T) {
+		check(t, "counted length", len(frame(t, "16 "+strings.Repeat("x", 16), 16)), 16)
+		check(t, "line length", len(frame(t, strings.Repeat("x", 15)+"\n", 16)), 16)
 	})
 
-	It("rejects a counted frame over the limit", func() {
+	t.Run("rejects a counted frame over the limit", func(t *testing.T) {
 		_, err := read("100 abc", 16)
-		Expect(err).To(MatchError(ContainSubstring("exceeds 16")))
+		wantErr(t, err, "exceeds 16")
 	})
 
-	It("rejects a line frame over the limit", func() {
+	t.Run("rejects a line frame over the limit", func(t *testing.T) {
 		_, err := read(strings.Repeat("x", 100)+"\n", 16)
-		Expect(err).To(MatchError(ContainSubstring("exceeds 16")))
+		wantErr(t, err, "exceeds 16")
 	})
 
-	It("rejects an over-long octet count", func() {
+	t.Run("rejects an over-long octet count", func(t *testing.T) {
 		_, err := read("12345678901 x", 64)
-		Expect(err).To(MatchError(ContainSubstring("octet count too long")))
+		wantErr(t, err, "octet count too long")
 	})
-})
+}
 
-var _ = Describe("Message.Marshal", func() {
-	It("round-trips an RFC5424 line through Parse", func() {
+func TestMessageMarshal(t *testing.T) {
+	t.Run("round-trips an RFC5424 line through Parse", func(t *testing.T) {
 		want := Message{
 			Facility:  FacilityAudit,
 			Severity:  SeverityInfo,
@@ -1268,27 +1380,28 @@ var _ = Describe("Message.Marshal", func() {
 			Message:   `{"event":"evidence"}`,
 		}
 		got, err := Parse(want.Marshal())
-		Expect(err).NotTo(HaveOccurred())
-		Expect(got.Facility).To(Equal(want.Facility))
-		Expect(got.Severity).To(Equal(want.Severity))
-		Expect(got.Timestamp).To(Equal(want.Timestamp))
-		Expect(got.Hostname).To(Equal(want.Hostname))
-		Expect(got.AppName).To(Equal(want.AppName))
-		Expect(got.ProcID).To(Equal(want.ProcID))
-		Expect(got.Data).To(Equal(want.Data))
-		Expect(got.Message).To(Equal(want.Message))
+		must(t, err)
+		check(t, "facility", got.Facility, want.Facility)
+		check(t, "severity", got.Severity, want.Severity)
+		check(t, "timestamp", got.Timestamp, want.Timestamp)
+		check(t, "hostname", got.Hostname, want.Hostname)
+		check(t, "app", got.AppName, want.AppName)
+		check(t, "procid", got.ProcID, want.ProcID)
+		check(t, "data", got.Data, want.Data)
+		check(t, "message", got.Message, want.Message)
 	})
 
-	It("writes a nil value for every absent field", func() {
-		line := string(Message{Severity: SeverityInfo, Message: "x"}.Marshal())
-		Expect(line).To(ContainSubstring("- - - - "))
+	t.Run("writes a nil value for every absent field", func(t *testing.T) {
+		if line := string(Message{Severity: SeverityInfo, Message: "x"}.Marshal()); !strings.Contains(line, "- - - - ") {
+			t.Errorf("got %q, want it to contain %q", line, "- - - - ")
+		}
 	})
 
-	It("writes a nil value for an absent timestamp", func() {
-		Expect(string(Message{Priority: 13, Message: "x"}.Marshal())).To(Equal("<13>1 - - - - - - x"))
+	t.Run("writes a nil value for an absent timestamp", func(t *testing.T) {
+		check(t, "line", string(Message{Priority: 13, Message: "x"}.Marshal()), "<13>1 - - - - - - x")
 	})
 
-	It("re-marshals a parsed line byte for byte", func() {
+	t.Run("re-marshals a parsed line byte for byte", func(t *testing.T) {
 		for _, line := range []string{
 			`<134>1 2024-03-01T04:05:06.000Z h a 1 - - x`,
 			`<134>1 2024-03-01T04:05:06.123Z h a 1 - [m k="v"] x`,
@@ -1296,18 +1409,19 @@ var _ = Describe("Message.Marshal", func() {
 			`<134>1 2024-03-01T04:05:06.000-07:30 h a 1 m - x`,
 			`<134>1 - h a 1 - - x`,
 		} {
-			m, err := Parse([]byte(line))
-			Expect(err).NotTo(HaveOccurred())
-			Expect(string(m.Marshal())).To(Equal(line))
+			check(t, "line", string(parse(t, line).Marshal()), line)
 		}
 	})
 
-	It("derives the priority from facility and severity", func() {
-		Expect(string(Message{Facility: FacilityAudit, Severity: SeverityError}.Marshal())).
-			To(HavePrefix("<107>1 "))
+	t.Run("derives the priority from facility and severity", func(t *testing.T) {
+		if line := string(Message{Facility: FacilityAudit, Severity: SeverityError}.Marshal()); !strings.HasPrefix(line, "<107>1 ") {
+			t.Errorf("got %q, want prefix %q", line, "<107>1 ")
+		}
 	})
 
-	It("keeps an explicit priority", func() {
-		Expect(string(Message{Priority: 13}.Marshal())).To(HavePrefix("<13>1 "))
+	t.Run("keeps an explicit priority", func(t *testing.T) {
+		if line := string(Message{Priority: 13}.Marshal()); !strings.HasPrefix(line, "<13>1 ") {
+			t.Errorf("got %q, want prefix %q", line, "<13>1 ")
+		}
 	})
-})
+}
