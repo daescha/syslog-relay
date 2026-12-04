@@ -571,6 +571,17 @@ var _ = Describe("Relay", func() {
 		Expect(len(got.all()[0].Message)).To(BeNumerically("<", 500))
 	})
 
+	It("truncates a record to a frame the receiver of the same limit accepts", func() {
+		recv, got, stop := startReceiver("tcp://127.0.0.1:0", func(o *ReceiverOptions) { o.MaxMessageSize = 128 })
+		defer stop()
+
+		relay := newRelay(targetFor(recv.Addr(), "TCP"), func(o *RelayOptions) { o.MaxMessageSize = 128 })
+		defer relay.Shutdown(2 * time.Second)
+
+		relay.Record(FacilityLocal0, SeverityInfo, strings.Repeat("x", 500))
+		Eventually(got.all).Should(HaveLen(1))
+	})
+
 	It("cuts a record at the maximum size back to a whole rune", func() {
 		Expect(truncate([]byte("a\xc3"))).To(Equal([]byte("a")))
 	})

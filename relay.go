@@ -311,8 +311,9 @@ func (r *Relay) bsdLine(rec record) []byte {
 }
 
 func (r *Relay) terminate(b []byte) []byte {
-	if len(b) > r.opts.MaxMessageSize {
-		b = truncate(b[:r.opts.MaxMessageSize])
+	// The newline counts towards the limit, so the frame fits a receiver with the same MaxMessageSize.
+	if len(b) >= r.opts.MaxMessageSize {
+		b = truncate(b[:r.opts.MaxMessageSize-1])
 	}
 	return append(b, '\n')
 }
