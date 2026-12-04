@@ -330,13 +330,16 @@ func withSequence(data string, seq uint64) string {
 	if len(cuts) == 0 || data[cuts[len(cuts)-1]] != ']' {
 		return data + "[meta " + id + "]"
 	}
-	element := " " + id
+	var b strings.Builder
+	b.WriteString(data[:start])
+	b.WriteString(" " + id)
 	for k := 1; k < len(cuts); k++ {
 		if param := data[cuts[k-1]:cuts[k]]; !strings.HasPrefix(param, " sequenceId=") {
-			element += param
+			b.WriteString(param)
 		}
 	}
-	return data[:start] + element + data[cuts[len(cuts)-1]:]
+	b.WriteString(data[cuts[len(cuts)-1]:])
+	return b.String()
 }
 
 func (r *Relay) bsdLine(rec record) []byte {
