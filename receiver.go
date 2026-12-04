@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -26,6 +27,9 @@ const (
 	AttrTransport = "transport"
 
 	maxLengthDigits = 10
+
+	DefaultHandshakeTimeout = 10 * time.Second
+	DefaultIdleTimeout      = 5 * time.Minute
 )
 
 // Accept errors that clear on their own, such as running out of file descriptors.
@@ -46,6 +50,10 @@ type ReceiverOptions struct {
 	// Listener or PacketConn, when set, replaces binding Address; Run closes it on return.
 	Listener   net.Listener
 	PacketConn net.PacketConn
+	// Bounds the TLS handshake; zero means DefaultHandshakeTimeout.
+	HandshakeTimeout time.Duration
+	// Closes a stream connection that sends no frame for this long; zero means DefaultIdleTimeout.
+	IdleTimeout time.Duration
 }
 
 type Receiver struct {
@@ -97,6 +105,12 @@ func (o *ReceiverOptions) applyDefaults() {
 	}
 	if o.MaxMessageSize <= 0 {
 		o.MaxMessageSize = DefaultMaxMessageSize
+	}
+	if o.HandshakeTimeout <= 0 {
+		o.HandshakeTimeout = DefaultHandshakeTimeout
+	}
+	if o.IdleTimeout <= 0 {
+		o.IdleTimeout = DefaultIdleTimeout
 	}
 }
 
@@ -210,6 +224,7 @@ func (r *Receiver) serve(ctx context.Context, conn net.Conn) {
 	defer stop()
 
 	if tc, ok := conn.(*tls.Conn); ok {
+		_ = conn.SetDeadline(time.Now().Add(r.opts.HandshakeTimeout))
 		if err := tc.HandshakeContext(ctx); err != nil {
 			r.logger.Warn("syslog receiver: tls handshake failed", "error", err, "peer", conn.RemoteAddr().String())
 			return
@@ -219,9 +234,10 @@ func (r *Receiver) serve(ctx context.Context, conn net.Conn) {
 	defer r.conns.Add(context.WithoutCancel(ctx), -1)
 	br := bufio.NewReader(conn)
 	for {
+		_ = conn.SetReadDeadline(time.Now().Add(r.opts.IdleTimeout))
 		frame, err := readFrame(br, r.opts.MaxMessageSize)
 		if err != nil {
-			if errors.Is(err, io.EOF) || shuttingDown(ctx, err) {
+			if errors.Is(err, io.EOF) || errors.Is(err, os.ErrDeadlineExceeded) || shuttingDown(ctx, err) {
 				return
 			}
 			r.reject(err, nil, "tcp")

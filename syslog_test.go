@@ -339,6 +339,21 @@ var _ = Describe("Receiver", func() {
 			Expect(got.all()[0].Message).To(Equal("secured"))
 		})
 
+		It("closes a connection that never completes the handshake", func() {
+			recv, _, stop := startReceiver("tcp://127.0.0.1:0", func(o *ReceiverOptions) {
+				o.TLS = pki.server("receiver", sender)
+				o.HandshakeTimeout = 100 * time.Millisecond
+			})
+			defer stop()
+
+			conn, err := net.Dial("tcp", recv.Addr().String())
+			Expect(err).NotTo(HaveOccurred())
+			defer conn.Close()
+			Expect(conn.SetReadDeadline(time.Now().Add(3 * time.Second))).To(Succeed())
+			_, err = conn.Read(make([]byte, 1))
+			Expect(err).To(MatchError(io.EOF))
+		})
+
 		It("drops frames from any other peer", func() {
 			recv, got, stop := start()
 			defer stop()
@@ -377,6 +392,26 @@ var _ = Describe("Receiver", func() {
 
 		_ = first.Close()
 		Eventually(got.all).Should(HaveLen(2))
+	})
+
+	It("frees the slot of a client that stays silent past IdleTimeout", func() {
+		recv, got, stop := startReceiver("tcp://127.0.0.1:0", func(o *ReceiverOptions) {
+			o.MaxConns = 1
+			o.IdleTimeout = 100 * time.Millisecond
+		})
+		defer stop()
+
+		silent, err := net.Dial("tcp", recv.Addr().String())
+		Expect(err).NotTo(HaveOccurred())
+		defer silent.Close()
+		time.Sleep(20 * time.Millisecond)
+
+		talker, err := net.Dial("tcp", recv.Addr().String())
+		Expect(err).NotTo(HaveOccurred())
+		defer talker.Close()
+		_, err = io.WriteString(talker, "<134>1 - h a 1 - - waited\n")
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(got.all, 2*time.Second).Should(HaveLen(1))
 	})
 
 	It("accepts octet-counted frames over tcp", func() {
