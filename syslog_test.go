@@ -1084,6 +1084,24 @@ var _ = Describe("Message.Marshal", func() {
 		Expect(line).To(ContainSubstring("- - - - "))
 	})
 
+	It("writes a nil value for an absent timestamp", func() {
+		Expect(string(Message{Priority: 13, Message: "x"}.Marshal())).To(Equal("<13>1 - - - - - - x"))
+	})
+
+	It("re-marshals a parsed line byte for byte", func() {
+		for _, line := range []string{
+			`<134>1 2024-03-01T04:05:06.000Z h a 1 - - x`,
+			`<134>1 2024-03-01T04:05:06.123Z h a 1 - [m k="v"] x`,
+			`<134>1 2024-03-01T04:05:06.123456+02:00 h a 1 - - x`,
+			`<134>1 2024-03-01T04:05:06.000-07:30 h a 1 m - x`,
+			`<134>1 - h a 1 - - x`,
+		} {
+			m, err := Parse([]byte(line))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(string(m.Marshal())).To(Equal(line))
+		}
+	})
+
 	It("derives the priority from facility and severity", func() {
 		Expect(string(Message{Facility: FacilityAudit, Severity: SeverityError}.Marshal())).
 			To(HavePrefix("<107>1 "))

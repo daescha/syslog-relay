@@ -35,7 +35,10 @@ const (
 	FacilityLocal7   = 23 << 3
 )
 
-const TimeFormat = "2006-01-02T15:04:05.000Z"
+const (
+	TimeFormat      = "2006-01-02T15:04:05.000Z07:00"
+	TimeFormatMicro = "2006-01-02T15:04:05.000000Z07:00"
+)
 
 const (
 	nilValue    = "-"
@@ -215,7 +218,18 @@ func (m Message) Marshal() []byte {
 	}
 	return fmt.Appendf(nil, "<%d>1 %s %s %s %s %s %s %s",
 		priority,
-		m.Timestamp.UTC().Format(TimeFormat),
+		stamp(m.Timestamp),
 		orNil(m.Hostname), orNil(m.AppName), orNil(m.ProcID),
 		orNil(m.MsgID), orNil(m.Data), msg)
+}
+
+// RFC 5424 allows six fractional digits; three suffice unless the microseconds are set.
+func stamp(t time.Time) string {
+	switch {
+	case t.IsZero():
+		return nilValue
+	case t.Nanosecond()/int(time.Microsecond)%1000 != 0:
+		return t.Format(TimeFormatMicro)
+	}
+	return t.Format(TimeFormat)
 }

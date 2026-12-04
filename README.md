@@ -57,6 +57,7 @@ return recv.Run(ctx)
 - Streams accept newline-terminated and octet-counted frames on the same connection.
 - `Listener` or `PacketConn` replaces binding `Address`, for example to use systemd socket activation.
 - `Parse` accepts what real senders emit: it does not enforce RFC 5424 field length limits.
+- `Marshal` writes the timestamp with its offset and three or six fractional digits, and `-` when it is zero.
 
 ## Metrics
 

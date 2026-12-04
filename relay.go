@@ -137,7 +137,7 @@ func (r *Relay) Record(facility, severity int, msg string) {
 	r.enqueue(record{msg: Message{
 		Facility:  facility,
 		Severity:  severity,
-		Timestamp: time.Now(),
+		Timestamp: time.Now().UTC(),
 		Hostname:  r.hostname,
 		AppName:   r.opts.AppName,
 		ProcID:    strconv.Itoa(r.pid),

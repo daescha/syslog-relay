@@ -32,7 +32,7 @@ func FuzzParse(f *testing.F) {
 		}
 		want := m
 		want.Version = 1
-		want.Timestamp = m.Timestamp.Truncate(time.Millisecond)
+		want.Timestamp = m.Timestamp.Truncate(time.Microsecond)
 		if !got.Timestamp.Equal(want.Timestamp) {
 			t.Fatalf("timestamp: got %v, want %v", got.Timestamp, want.Timestamp)
 		}
