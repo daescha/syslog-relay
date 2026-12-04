@@ -294,22 +294,35 @@ func (r *Relay) line(rec record, limit int) []byte {
 	return terminate(m.Marshal(), limit)
 }
 
-// A receiver spots a lost record as a gap, so every record carries a sequence. It leads an existing
-// meta element and is appended as one otherwise, which is where syslog-ng puts it.
+// Every record carries a sequence so a receiver spots a lost one; it leads the meta element, where syslog-ng puts it.
 func withSequence(data string, seq uint64) string {
-	id := fmt.Sprintf("sequenceId=%q", strconv.FormatUint(seq, 10))
-	for i := range len(data) {
-		if data[i] != '[' || (i > 0 && data[i-1] != ']') {
-			continue
+	id := `sequenceId="` + strconv.FormatUint(seq, 10) + `"`
+	start, inMeta := -1, false
+	var cuts []int
+	walkStructuredData(data, func(i int) bool {
+		switch data[i] {
+		case '[':
+			if start < 0 && (strings.HasPrefix(data[i:], "[meta ") || strings.HasPrefix(data[i:], "[meta]")) {
+				start, inMeta = i+len("[meta"), true
+			}
+		case ' ', ']':
+			if inMeta {
+				cuts = append(cuts, i)
+				inMeta = data[i] == ' '
+			}
 		}
-		if strings.HasPrefix(data[i:], "[meta ") {
-			return data[:i+6] + id + " " + data[i+6:]
-		}
-		if strings.HasPrefix(data[i:], "[meta]") {
-			return data[:i+5] + " " + id + data[i+5:]
+		return true
+	})
+	if len(cuts) == 0 || data[cuts[len(cuts)-1]] != ']' {
+		return data + "[meta " + id + "]"
+	}
+	element := " " + id
+	for k := 1; k < len(cuts); k++ {
+		if param := data[cuts[k-1]:cuts[k]]; !strings.HasPrefix(param, " sequenceId=") {
+			element += param
 		}
 	}
-	return data + "[meta " + id + "]"
+	return data[:start] + element + data[cuts[len(cuts)-1]:]
 }
 
 func (r *Relay) bsdLine(rec record) []byte {

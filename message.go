@@ -141,32 +141,49 @@ func scanStructuredData(s string) (string, string, error) {
 	if s[0] != '[' {
 		return "", "", fmt.Errorf("syslog: malformed structured data")
 	}
-	inElement, quoted, escaped := false, false, false
+	inElement, end := false, -1
+	quoted := walkStructuredData(s, func(i int) bool {
+		switch s[i] {
+		case '[':
+			inElement = true
+		case ']':
+			inElement = false
+		case ' ':
+			if !inElement {
+				end = i
+				return false
+			}
+		}
+		return true
+	})
+	switch {
+	case end >= 0:
+		return s[:end], s[end+1:], nil
+	case inElement || quoted:
+		return "", "", fmt.Errorf("syslog: unterminated structured data")
+	}
+	return s, "", nil
+}
+
+// walkStructuredData visits each byte outside a quoted value until visit returns false, and reports an open quote.
+func walkStructuredData(s string, visit func(i int) bool) bool {
+	quoted, escaped := false, false
 	for i := range len(s) {
-		c := s[i]
-		switch {
+		switch c := s[i]; {
 		case escaped:
 			escaped = false
 		case quoted && c == '\\':
 			escaped = true
 		case quoted:
-			if c == '"' {
-				quoted = false
+			quoted = c != '"'
+		default:
+			quoted = c == '"'
+			if !visit(i) {
+				return false
 			}
-		case c == '"':
-			quoted = true
-		case c == '[':
-			inElement = true
-		case c == ']':
-			inElement = false
-		case c == ' ' && !inElement:
-			return s[:i], s[i+1:], nil
 		}
 	}
-	if inElement || quoted {
-		return "", "", fmt.Errorf("syslog: unterminated structured data")
-	}
-	return s, "", nil
+	return quoted
 }
 
 func parse3164(m Message, rest string) (Message, error) {

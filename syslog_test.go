@@ -825,6 +825,20 @@ var _ = Describe("Relay", func() {
 		Expect(got.all()[2].Data).To(Equal(`[meta sequenceId="3" ref="7"][other x="1"]`))
 	})
 
+	DescribeTable("stamps the sequence into the meta element",
+		func(data, want string) {
+			Expect(withSequence(data, 9)).To(Equal(want))
+		},
+		Entry("no data", "", `[meta sequenceId="9"]`),
+		Entry("empty meta", `[meta]`, `[meta sequenceId="9"]`),
+		Entry("meta after another element", `[a x="1"][meta ref="7"]`, `[a x="1"][meta sequenceId="9" ref="7"]`),
+		Entry("meta text inside a quoted value", `[x k="a][meta y"]`, `[x k="a][meta y"][meta sequenceId="9"]`),
+		Entry("escaped quote before meta text", `[x k="a\"][meta y"]`, `[x k="a\"][meta y"][meta sequenceId="9"]`),
+		Entry("existing sequence first", `[meta sequenceId="5" ref="7"]`, `[meta sequenceId="9" ref="7"]`),
+		Entry("existing sequence last", `[meta ref="7" sequenceId="5"]`, `[meta sequenceId="9" ref="7"]`),
+		Entry("quoted space in meta", `[meta ref="a b"]`, `[meta sequenceId="9" ref="a b"]`),
+	)
+
 	It("writes a forwarded message to stdout unchanged", func() {
 		out := &syncWriter{}
 		relay := NewRelay(RelayOptions{AppName: "test", Stdout: out})
