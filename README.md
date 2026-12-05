@@ -54,6 +54,8 @@ if err != nil {
 return recv.Run(ctx)
 ```
 
+- A bare `host:port` receiver address means TCP; use `udp://host:port` for UDP.
+- `MaxConns` caps open stream connections; zero means no cap.
 - Streams accept newline-terminated and octet-counted frames on the same connection.
 - `HandshakeTimeout` (default 10s) bounds the TLS handshake, and `IdleTimeout` (default 5m) closes a stream that
   sends no frame for that long, so silent clients do not hold `MaxConns` slots.
