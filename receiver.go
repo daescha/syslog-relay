@@ -24,29 +24,41 @@ import (
 )
 
 const (
+	// AttrTransport is the metric attribute that names the network a frame arrived on.
 	AttrTransport = "transport"
 
 	maxLengthDigits = 10
 
+	// DefaultHandshakeTimeout is the HandshakeTimeout a Receiver uses when the option is zero.
 	DefaultHandshakeTimeout = 10 * time.Second
-	DefaultIdleTimeout      = 5 * time.Minute
+	// DefaultIdleTimeout is the IdleTimeout a Receiver uses when the option is zero.
+	DefaultIdleTimeout = 5 * time.Minute
 )
 
 // Accept errors that clear on their own, such as running out of file descriptors.
 var retryAccept = []syscall.Errno{syscall.EMFILE, syscall.ENFILE, syscall.ENOBUFS, syscall.ENOMEM, syscall.ECONNABORTED}
 
+// ReceiverOptions configures a Receiver; Handler and one of Address, Listener or PacketConn are required.
 type ReceiverOptions struct {
-	Address        string
-	AppName        string
-	TLS            *tls.Config
-	MaxConns       int
-	Logger         *slog.Logger
+	// Address reads like a Target, except that a bare host:port means tcp.
+	Address string
+	// AppName labels the default logger; empty means "syslog".
+	AppName string
+	// TLS, when set, wraps every stream connection; it does not apply to packet sockets.
+	TLS *tls.Config
+	// MaxConns caps open stream connections; zero or less means no cap.
+	MaxConns int
+	// Logger defaults to slog.Default with an app attribute.
+	Logger *slog.Logger
+	// MaxMessageSize caps a frame in bytes; zero means DefaultMaxMessageSize.
 	MaxMessageSize int
 	Handler        func(context.Context, Message)
-	OnInvalid      func(error, []byte)
-	Received       metric.Int64Counter
-	Invalid        metric.Int64Counter
-	Connections    metric.Int64UpDownCounter
+	// OnInvalid gets each rejected frame, nil for a broken stream; nil logs a warning instead.
+	OnInvalid func(error, []byte)
+	// Received, Invalid and Connections are optional; nil records nothing.
+	Received    metric.Int64Counter
+	Invalid     metric.Int64Counter
+	Connections metric.Int64UpDownCounter
 	// Listener or PacketConn, when set, replaces binding Address; Run closes it on return.
 	Listener   net.Listener
 	PacketConn net.PacketConn
@@ -56,6 +68,7 @@ type ReceiverOptions struct {
 	IdleTimeout time.Duration
 }
 
+// Receiver listens for syslog frames and passes each parsed message to the handler.
 type Receiver struct {
 	opts   ReceiverOptions
 	logger *slog.Logger
@@ -66,6 +79,7 @@ type Receiver struct {
 	conns    metric.Int64UpDownCounter
 }
 
+// NewReceiver checks opts and fills in defaults; it does not bind until Run.
 func NewReceiver(opts ReceiverOptions) (*Receiver, error) {
 	if opts.Address == "" && opts.Listener == nil && opts.PacketConn == nil {
 		return nil, fmt.Errorf("syslog: receiver address is required")
@@ -83,11 +97,13 @@ func NewReceiver(opts ReceiverOptions) (*Receiver, error) {
 	}, nil
 }
 
+// Addr returns the bound address once Run is listening, and nil before.
 func (r *Receiver) Addr() net.Addr {
 	a, _ := r.addr.Load().(net.Addr)
 	return a
 }
 
+// Run serves until ctx ends and then returns nil; it returns the error when binding or accepting fails.
 func (r *Receiver) Run(ctx context.Context) error {
 	if network, _ := listenAddress(r.opts.Address); r.opts.PacketConn != nil ||
 		r.opts.Listener == nil && (network == "udp" || network == "unixgram") {

@@ -1,3 +1,4 @@
+// Package syslogrelay sends, receives, parses and writes syslog messages in RFC 5424 and RFC 3164 form.
 package syslogrelay
 
 import (
@@ -7,6 +8,7 @@ import (
 	"time"
 )
 
+// Severity values, from most to least urgent, as RFC 5424 numbers them.
 const (
 	SeverityEmergency = 0
 	SeverityAlert     = 1
@@ -18,6 +20,7 @@ const (
 	SeverityDebug     = 7
 )
 
+// Facility values, shifted left by three so a facility ORed with a severity gives the priority.
 const (
 	FacilityKernel   = 0 << 3
 	FacilityUser     = 1 << 3
@@ -35,6 +38,7 @@ const (
 	FacilityLocal7   = 23 << 3
 )
 
+// Timestamp layouts that Marshal writes, with millisecond and microsecond precision.
 const (
 	TimeFormat      = "2006-01-02T15:04:05.000Z07:00"
 	TimeFormatMicro = "2006-01-02T15:04:05.000000Z07:00"
@@ -48,6 +52,7 @@ const (
 	bom         = "\xef\xbb\xbf"
 )
 
+// Message is one syslog message; Data holds the structured data as raw text.
 type Message struct {
 	Priority  int
 	Facility  int
@@ -62,6 +67,7 @@ type Message struct {
 	Message   string
 }
 
+// Parse reads an RFC 5424 message, or an RFC 3164 message when the version field is missing.
 func Parse(line []byte) (Message, error) {
 	s := strings.TrimRight(string(line), "\r\n")
 	if !strings.HasPrefix(s, "<") {
@@ -229,6 +235,7 @@ func orNil(v string) string {
 	return v
 }
 
+// Marshal writes m as RFC 5424; a zero Priority falls back to Facility | Severity.
 func (m Message) Marshal() []byte {
 	priority := m.Priority
 	if priority == 0 {

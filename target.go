@@ -7,8 +7,10 @@ import (
 	"strings"
 )
 
+// DefaultPort is the port a tcp or udp target uses when it names none.
 const DefaultPort = 514
 
+// Target is a syslog destination such as tcp://host:port, unix:///path or a bare host[:port], which means udp.
 type Target string
 
 func (t Target) split() (network, address string) {
@@ -21,11 +23,13 @@ func (t Target) split() (network, address string) {
 	return "udp", string(t)
 }
 
+// Network returns tcp, udp, unix or unixgram, or the lowercased scheme as written.
 func (t Target) Network() string {
 	network, _ := t.split()
 	return network
 }
 
+// Address returns the socket path, or host:port with DefaultPort filled in.
 func (t Target) Address() string {
 	network, address := t.split()
 	if network == "unix" || network == "unixgram" {
@@ -41,6 +45,7 @@ func hostPort(address string) (host, port string) {
 	return strings.TrimSuffix(strings.TrimPrefix(address, "["), "]"), strconv.Itoa(DefaultPort)
 }
 
+// Validate reports a target with an unknown network, an empty host or path, or a port outside 1..65535.
 func (t Target) Validate() error {
 	if t == "" {
 		return fmt.Errorf("syslog target is empty")

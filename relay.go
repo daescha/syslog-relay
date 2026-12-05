@@ -23,13 +23,16 @@ import (
 	"go.opentelemetry.io/otel/metric/noop"
 )
 
+// OverflowPolicy picks what Relay does when a queue is full.
 type OverflowPolicy int
 
+// DropOnFull drops the record at once; BlockOnFull waits up to FullTimeout for room.
 const (
 	DropOnFull OverflowPolicy = iota
 	BlockOnFull
 )
 
+// Drop reasons, recorded as the error.type attribute of the dropped metric.
 const (
 	DropRelayClosing        = "relay_closing"
 	DropRelayQueueFull      = "relay_queue_full"
@@ -39,11 +42,13 @@ const (
 	DropTargetRemoved       = "target_removed"
 )
 
+// Metric attribute keys for the relay counters.
 const (
 	AttrErrorType = "error.type"
 	AttrTarget    = "target"
 )
 
+// Defaults that applyDefaults fills in for zero option values.
 const (
 	DefaultMaxMessageSize = 65536
 	// Largest payload of one IPv4 udp datagram.
@@ -58,17 +63,26 @@ const (
 	DefaultWriteTimeout    = 10 * time.Second
 )
 
+// RelayOptions configures a Relay; every field is optional.
 type RelayOptions struct {
+	// AppName is the APP-NAME of records from Record; empty means "syslog".
 	AppName string
-	Logger  *slog.Logger
+	// Logger defaults to slog.Default with an app attribute.
+	Logger *slog.Logger
 	// Stdout, when set, receives a copy of every record.
-	Stdout          io.Writer
-	StdoutBSD       bool
-	QueueDepth      int
-	MaxMessageSize  int
-	OnFull          OverflowPolicy
-	FullTimeout     time.Duration
-	Meter           metric.Meter
+	Stdout io.Writer
+	// StdoutBSD writes the Stdout copy in RFC 3164 form.
+	StdoutBSD bool
+	// QueueDepth sizes the relay queue and each target queue in records; zero means DefaultQueueDepth.
+	QueueDepth int
+	// MaxMessageSize caps a line in bytes, newline included; zero means DefaultMaxMessageSize.
+	MaxMessageSize int
+	OnFull         OverflowPolicy
+	// FullTimeout bounds the wait of BlockOnFull; zero means DefaultFullTimeout.
+	FullTimeout time.Duration
+	// Meter creates the counters; nil records nothing.
+	Meter metric.Meter
+	// ForwardedMetric and DroppedMetric name the counters; empty means syslog.forwarded and syslog.dropped.
 	ForwardedMetric string
 	DroppedMetric   string
 	// Bounds each target dial; zero means DefaultDialTimeout.
@@ -79,7 +93,7 @@ type RelayOptions struct {
 	FailureCooldown time.Duration
 	// Gap between forwarding-failure warnings per target; zero means DefaultLogInterval.
 	LogInterval time.Duration
-	// Redials a target after this age, less up to a quarter of jitter, so records spread across its replicas.
+	// Redials a target after this age, less up to a quarter of jitter, to spread load; zero means DefaultMaxConnAge.
 	MaxConnAge time.Duration
 	// Bounds each write to a target; zero means DefaultWriteTimeout.
 	WriteTimeout time.Duration
@@ -91,6 +105,7 @@ type record struct {
 	verbatim bool
 }
 
+// Relay queues records and sends each one to every target.
 type Relay struct {
 	opts     RelayOptions
 	logger   *slog.Logger
@@ -113,6 +128,7 @@ type Relay struct {
 	dropped   metric.Int64Counter
 }
 
+// NewRelay fills in defaults and starts the relay without targets.
 func NewRelay(opts RelayOptions) *Relay {
 	opts.applyDefaults()
 	forwarded, _ := opts.Meter.Int64Counter(opts.ForwardedMetric,
@@ -138,6 +154,7 @@ func NewRelay(opts RelayOptions) *Relay {
 	return r
 }
 
+// Record queues msg with the current time and this process's hostname, AppName and pid.
 func (r *Relay) Record(facility, severity int, msg string) {
 	r.enqueue(record{msg: Message{
 		Facility:  facility,
@@ -168,6 +185,7 @@ func (r *Relay) enqueue(rec record) {
 	}
 }
 
+// SetTargets replaces the targets; a kept target keeps its connection and queue.
 func (r *Relay) SetTargets(targets []Target) {
 	r.mu.Lock()
 	if r.closing.Load() {
@@ -197,6 +215,7 @@ func (r *Relay) SetTargets(targets []Target) {
 	}
 }
 
+// Shutdown stops new records and drains every queue until timeout; later calls do nothing.
 func (r *Relay) Shutdown(timeout time.Duration) {
 	if !r.closing.CompareAndSwap(false, true) {
 		return
